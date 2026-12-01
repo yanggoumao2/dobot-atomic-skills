@@ -43,7 +43,7 @@ DATA = ROOT / "calibration-data" / "chem-demo" / "dropper"
 RIGHT_MODEL = (ROOT / "calibration-data" / "chem-demo" / "wrist-board" /
                "right-20261121_155150-recovery-20261121_161320_332390" / "checker_multiview_validation.json")
 TABLE = TABLE_Z["right"]
-RACK_HINT_XY = (-299.0, -255.0)   # bulb, top frame 11-25 15:50 (rack moved toward the base; was -345,-365)
+RACK_HINT_XY = (-311.0, -339.0)   # bulb, top frame 11-30 (workstation; rack moved again; 11-25: -299,-255)
 RACK_HINT_RADIUS = 110.0
 ASSUMED_BULB_TOP = 163.0          # above the table, until the wrist measures it (wrist depth 11-25 00:58)
 BLUE_LO, BLUE_HI = (85, 45, 40), (125, 255, 255)   # OpenCV HSV; blue paper (pale in the top view)
@@ -56,6 +56,8 @@ PRIOR_TOL_MM = 6.0                # tube centre may shift this much between runs
                                   # stays the run-start value: chaining measurements let it drift 10 mm (17:03)
 SUCK_CODE = 26                    # squeezed bulb stalls the jaws at ~14 (5.0 mm). 20 (7.2 mm) drew too little
                                   # water (Kunyu 11-25 17:09); 26 = 9.3 mm
+TUBE_MOUTH_ABOVE_TABLE = 115.0    # 50 ml tube mouth, wrist depth 11-25 00:58
+TIP_ABOVE_TABLE_IN_TUBE = 3.0     # dropper tip rests in the conical bottom: assume it nearly touches the table
 TUBE_RIM_RADIUS = 14.3            # 50 ml tube mouth seen by the wrist (free fits 11-25: 14.0-15.0)
 JAW_OPEN_MM = 91.6                # 255 = fully open; 180 held the 64 mm bottle -> linear, 0.359 mm/code
 MM_PER_CODE = JAW_OPEN_MM / 255.0
@@ -303,6 +305,89 @@ def _project(K: np.ndarray, T_base_camera: np.ndarray, pts: np.ndarray) -> np.nd
     return uv[:, :2] / uv[:, 2:3]
 
 
+# ------------------------------------------------------------------------- axis grasp geometry
+PAD_TOOL = np.array([3.0, 0.0, -16.0])     # pad midpoint in the controller tool frame (hand-eye)
+CENTRE_REF = DATA / "centre_ref.json"       # bulb between touching jaws when Kunyu confirmed it centred
+
+
+def dropper_axis(bulb_top: Sequence[float], tube_centre_xy: Sequence[float],
+                 tip_above_table: float = TIP_ABOVE_TABLE_IN_TUBE) -> np.ndarray:
+    """Unit vector pointing up the dropper: from its tip (tube-bottom centre) to the bulb top."""
+    tip = np.array([tube_centre_xy[0], tube_centre_xy[1], TABLE + tip_above_table])
+    u = np.asarray(bulb_top, float) - tip
+    return u / np.linalg.norm(u)
+
+
+def tilted_rpy(down_rpy: Sequence[float], axis_up: Sequence[float]) -> list[float]:
+    """Tool orientation with tool Z pointing down the dropper (-axis), reached from the tool-down
+    orientation by the smallest rotation (keeps the jaw heading)."""
+    from task_skills.chemistry.geometry import euler_zyx_to_matrix, matrix_to_euler_zyx, rotation_about_axis_deg
+    R = np.array(euler_zyx_to_matrix(list(down_rpy)), float)
+    z_old, z_new = R[:, 2], -np.asarray(axis_up, float)
+    k = np.cross(z_old, z_new)
+    angle = math.degrees(math.atan2(np.linalg.norm(k), float(z_old @ z_new)))
+    if angle < 1e-6:
+        return [float(v) for v in down_rpy]
+    R_new = np.array(rotation_about_axis_deg(list(k / np.linalg.norm(k)), angle), float) @ R
+    return [float(v) for v in matrix_to_euler_zyx(R_new.tolist())]
+
+
+def _tips_offset(rpy: Sequence[float]) -> np.ndarray:
+    """cw fingertip point minus the controller (flange) position. The controller reports the FLANGE;
+    the tips are FINGERTIP_FROM_FLANGE_MM along tool +Z, and cw numbers sit that much higher in Z
+    (gripper_geometry). Tool down: the two cancel (flange Z = cw tip Z, what every vertical move uses);
+    tilted 5 deg: the tips move ~16 mm sideways (23:50 run: the bulb ended outside the jaws)."""
+    from chem_demo.gripper_geometry import FINGERTIP_FROM_FLANGE_MM as L
+    R = pose_matrix([0, 0, 0, *rpy])[:3, :3]
+    return R @ np.array([0.0, 0.0, L]) + np.array([0.0, 0.0, L])
+
+
+def tcp_for_pad(pad_point: Sequence[float], rpy: Sequence[float]) -> list[float]:
+    """Controller (flange) position that puts the pad midpoint at ``pad_point`` (cw)."""
+    R = pose_matrix([0, 0, 0, *rpy])[:3, :3]
+    return [float(v) for v in np.asarray(pad_point, float) - R @ PAD_TOOL - _tips_offset(rpy)]
+
+
+def pad_point_of(tcp: Sequence[float], rpy: Sequence[float]) -> np.ndarray:
+    R = pose_matrix([0, 0, 0, *rpy])[:3, :3]
+    return np.asarray(tcp, float) + _tips_offset(rpy) + R @ PAD_TOOL
+
+
+PAD_ACROSS = DATA / "pad_across_offset.json"   # measured shift of the real pad centre across the pad width
+
+
+def across_dir_base(rpy: Sequence[float], T_tool_camera: np.ndarray) -> np.ndarray:
+    """Base-frame unit vector across the pad width (perpendicular to the closing axis and the tool axis)."""
+    Rtc = T_tool_camera[:3, :3]
+    jaw = Rtc[:, 0] - (Rtc[:, 0] @ np.array([0, 0, 1.0])) * np.array([0, 0, 1.0])
+    jaw /= np.linalg.norm(jaw)
+    across_t = np.cross(np.array([0, 0, 1.0]), jaw)
+    return pose_matrix([0, 0, 0, *rpy])[:3, :3] @ across_t
+
+
+def stored_across_offset() -> float:
+    if not PAD_ACROSS.exists():
+        return 0.0
+    return float(json.loads(PAD_ACROSS.read_text(encoding="utf-8"))["offset_mm"])
+
+
+def front_blue(image: np.ndarray, roi: Sequence[int]) -> int:
+    """Visible blue (bulb) pixels in the front C920 view inside roi = (x0, y0, x1, y1)."""
+    x0, y0, x1, y1 = roi
+    hsv = cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+    return int(cv2.inRange(hsv, (85, 80, 60), (115, 255, 255)).astype(bool).sum())
+
+
+def split_in_jaws(d_cam: Sequence[float], T_tool_camera: np.ndarray) -> tuple[float, float]:
+    """Camera-frame displacement -> (along the closing axis, across the pad width), tool frame."""
+    Rtc = T_tool_camera[:3, :3]
+    jaw = Rtc[:, 0] - (Rtc[:, 0] @ np.array([0, 0, 1.0])) * np.array([0, 0, 1.0])
+    jaw /= np.linalg.norm(jaw)
+    across = np.cross(np.array([0, 0, 1.0]), jaw)
+    d = Rtc @ np.asarray(d_cam, float)
+    return float(d @ jaw), float(d @ across)
+
+
 # ---------------------------------------------------------------------------------------- run
 class DropperPick:
     def __init__(self, arm: Any, args: argparse.Namespace, out_dir: Path, *, stop_pressed=lambda: False):
@@ -412,8 +497,9 @@ class DropperPick:
                 self.straight([target[0], target[1], z], f"{label}对准")
         raise RuntimeError(f"{args.max_iter} 次后仍未对准到 {args.tol} mm 以内")
 
-    def grip(self, code: int, speed: int, label: str) -> dict:
-        feedback = self.arm.grip_to(int(code), speed)
+    def grip(self, code: int, speed: int, label: str, timeout_s: float = 8.0) -> dict:
+        feedback = (self.arm.grip_to(int(code), speed) if timeout_s == 8.0
+                    else self.arm.grip_to(int(code), speed, timeout_s=timeout_s))
         self.step("gripper", label=label, **feedback)
         log_line(f"夹爪{label}：{feedback.get('start')} -> {feedback.get('final')}（目标 {code}）")
         return feedback
@@ -527,12 +613,29 @@ class DropperPick:
         centre_xy, lean_mm = list(guess[:2]), 0.0
         if args.straighten:
             lean = self.measure_lean(guess, rim, "低位管口")
+            for fix in range(2):
+                # The high-height rim fit can fail and fall back to the last centre (11-30 23:30: the
+                # dropper leaned another way after the put-back): turn again on the low-height fit.
+                if lean["lean_mm"] < args.align_min or lean.get("from_prior"):
+                    break
+                jaw = jaw_axis_xy(self.jog.rpy, self.T_tool_camera)
+                along = abs(float(np.dot(jaw, lean["lean_xy"])))
+                if math.sqrt(max(0.0, lean["lean_mm"] ** 2 - along ** 2)) <= args.max_across:
+                    break
+                turn = jaw_rotation_deg(self.jog.rpy, self.T_tool_camera, lean["lean_xy"])
+                self.rotate_tool(self.jog.rpy[2] + turn, f"按低位管口再转一次夹爪（第 {fix + 1} 次）")
+                guess = self.refine(pre_tip if pre_tip < args.hover - 5 else args.hover, guess, "低位")
+                seen = self._last_look()
+                rim = seen.get("rim_z")
+                rim_above = None if rim is None else rim - TABLE
+                lean = self.measure_lean(guess, rim, "低位管口")
+            bulb_top = guess[2] - TABLE
             self.log["lean"] = lean
             if lean["lean_mm"] >= args.align_min:
                 jaw = jaw_axis_xy(self.jog.rpy, self.T_tool_camera)
                 along = abs(float(np.dot(jaw, lean["lean_xy"])))
                 across = math.sqrt(max(0.0, lean["lean_mm"] ** 2 - along ** 2))
-                if across > args.max_across:
+                if across > args.max_across and not args.axis_grasp:
                     raise RuntimeError(f"倾斜方向与夹爪合拢方向还差 {across:.1f} mm（>{args.max_across}），没有合爪")
                 pad = pad_offset_xy(self.jog.rpy)
                 centre_xy = [lean["centre"][0] - pad[0], lean["centre"][1] - pad[1]]
@@ -561,21 +664,32 @@ class DropperPick:
             self.straight(home, "直线回拍照位")
             return "只看：已对准并回拍照位"
 
+        if args.axis_grasp:
+            return self.axis_grasp(guess, plan, tag)
         grasp_z = TABLE + plan["grip_tips_above_table"]
         if grasp_z < TABLE + args.min_tip:
             raise RuntimeError(f"抓取高度 {plan['grip_tips_above_table']} mm 低于下限 {args.min_tip}")
         # Check the whole descent + lift before the jaws move.
         lift_z = grasp_z + args.lift
-        out_xyz = self.retreat_point([*centre_xy, lift_z])
+        carry = None
+        if args.titrate:
+            carry = self.titration_plan(plan["grip_tips_above_table"], self.jog.rpy)
+            lift_z = carry["carry_z"]
+            plan["lift_mm"] = round(lift_z - grasp_z, 1)
+            self.log["titration"] = carry
+            log_line(f"滴定计划：{carry}")
+        out_xyz = None if args.titrate else self.retreat_point([*centre_xy, lift_z])
         # The whole descent + lift (+ retreat) must be reachable before the jaws move: at the first
         # rack position the arm topped out 82 mm up with the dropper tip still in its tube (00:59).
         saved = (list(self.jog.xyz), list(self.jog.joints))
         try:
             route = ([[*centre_xy, self.jog.xyz[2]], [*centre_xy, grasp_z], [*centre_xy, lift_z]]
-                     + ([out_xyz] if out_xyz else []))
+                     + ([out_xyz] if out_xyz else [])
+                     + ([[*carry["flange_xy"], carry["drip_z"]], [*centre_xy, lift_z]] if carry else []))
             self.jog.check_route(route)
         except Exception as error:  # noqa: BLE001
-            raise RuntimeError(f"提起 {args.lift:.0f} mm 够不到（{error}）：没有合爪。把试管架往右臂底座方向挪近") from error
+            what = "提起并平移到烧杯上方" if carry else f"提起 {args.lift:.0f} mm"
+            raise RuntimeError(f"{what}够不到（{error}）：没有合爪。把试管架/烧杯往右臂底座方向挪近") from error
         finally:
             self.jog.xyz, self.jog.joints = saved
         self.grip(plan["pre_close_code"], 5, "预合到捏头宽度+余量" + ("+倾斜" if lean_mm else ""))
@@ -584,7 +698,7 @@ class DropperPick:
         self.straight([self.jog.xyz[0], self.jog.xyz[1], grasp_z], "下降到抓取高度")
         before = self.camera.grab(flush=3, require_fresh_pair=True)
         cv2.imwrite(str(self.out_dir / "frames" / f"grasp_before_close{tag}.png"), before["color"])
-        fb = self.grip(plan["close_code"], 3, "合爪")
+        fb = self.close_centred(plan, centre_xy, grasp_z, tag)
         held_code = fb.get("final")
         if args.suck:
             # The closing jaws squeeze the bulb with the tip under water; opening them a little lets
@@ -635,6 +749,512 @@ class DropperPick:
         self.camera.pause()
         self.side_frames("lifted")
         return "提起" if held.get("held") else "提起后没确认夹住"
+
+    def titration_plan(self, tips_above_table: float, rpy: Sequence[float],
+                       tip_below_pad: float | None = None) -> dict[str, Any]:
+        """Carry height and drip point. The dropper hangs below the pad midpoint, its tip about
+        ``tips - TIP_ABOVE_TABLE_IN_TUBE`` below the fingertips (tip resting in the tube bottom at the
+        grasp). Carry high enough that the tip clears the tube mouth and the beaker rim by
+        ``--carry-clear``; drip at that height over a point ``--drip-offset`` from the beaker axis
+        toward the right base (the side with the most reach, away from the glass rod)."""
+        a = self.args
+        bx, by = a.beaker_xy
+        r = math.hypot(bx, by)
+        shift = min(a.drip_offset, max(0.0, a.beaker_radius - 12.0))   # default 0: the centre
+        drip = [bx - bx / r * shift, by - by / r * shift]
+        pad = pad_offset_xy(rpy)
+        tip_below = (tips_above_table - TIP_ABOVE_TABLE_IN_TUBE if tip_below_pad is None
+                     else tip_below_pad + PAD_TOOL[2])        # pad is 16 above the fingertips
+        clear_of = max(a.beaker_rim, TUBE_MOUTH_ABOVE_TABLE)
+        carry_z = TABLE + clear_of + a.carry_clear + tip_below
+        # Over the beaker only its rim matters (the tube mouth is higher): drip lower, which is what
+        # makes the centre reachable (11-30: 501.7 at the tube, centre tops out at ~494).
+        drip_z = TABLE + a.beaker_rim + a.carry_clear + tip_below
+        return {"beaker_xy": [round(bx, 1), round(by, 1)], "beaker_rim_above_table": a.beaker_rim,
+                "drip_z": round(drip_z, 1),
+                "drip_xy": [round(float(v), 2) for v in drip], "flange_xy": [round(float(drip[0] - pad[0]), 2), round(float(drip[1] - pad[1]), 2)],
+                "tip_below_tips_mm": round(tip_below, 1), "carry_z": round(carry_z, 1),
+                "tip_above_table_carrying": round(clear_of + a.carry_clear, 1),
+                "tip_above_rim_at_drip": round(a.carry_clear, 1)}
+
+    def drip(self) -> dict[str, Any]:
+        """Squeeze --drip-step codes more per drop, never releasing in between (no air drawn back)."""
+        a = self.args
+        start = int(self.arm.gripper_position())
+        target, done = start, []
+        for i in range(1, a.drips + 1):
+            target = max(a.drip_min, target - a.drip_step)
+            fb = self.grip(target, a.drip_speed, f"第 {i} 滴：捏紧到 {target}")
+            done.append(int(fb.get("final", target)))
+            time.sleep(a.drip_dwell)
+            if target <= a.drip_min:
+                log_line(f"已捏到最紧 {a.drip_min}，停止")
+                break
+        out = {"start_code": start, "reached": done, **{k: getattr(a, k) for k in
+               ("drip_step", "drip_min", "drips", "drip_dwell", "drip_speed")}}
+        self.log["drip"] = out
+        return out
+
+    def titrate(self) -> str:
+        """Holding the filled dropper at the lifted pose: over the beaker, drip, back, put back."""
+        carry = self.log["titration"]
+        lifted = list(self.jog.xyz)
+        # One straight leg down and across: the tip drops from (tube mouth + clear) to (rim + clear)
+        # while it crosses the rim, so it never comes closer than --carry-clear to either.
+        self.straight([*carry["flange_xy"], carry["drip_z"]], "斜向下移到烧杯中心上方（滴加点）")
+        self.log["drip_pose"] = [*self.jog.xyz, *self.jog.rpy]
+        self.save()
+        self.side_frames("over_beaker")
+        out = self.drip()
+        self.save()
+        self.side_frames("after_drip")
+        self.straight(lifted, "斜向上移回试管正上方")
+        result = self.put_back(self.log)
+        return f"滴定完成：滴 {len(out['reached'])} 次（夹爪 {out['start_code']} -> {out['reached'][-1] if out['reached'] else out['start_code']}），{result}"
+
+    # -- axis grasp: tool along the leaning dropper, symmetric close, checks before every lift
+    def pose_path(self, xyz: Sequence[float], rpy: Sequence[float], seed=None) -> list[float]:
+        """IK-check a straight pose move (position and orientation together) every 5 mm / 1 deg."""
+        start_p, start_r = np.array(self.jog.xyz, float), list(self.jog.rpy)
+        R0 = pose_matrix([0, 0, 0, *start_r])[:3, :3]
+        R1 = pose_matrix([0, 0, 0, *rpy])[:3, :3]
+        rv, _ = cv2.Rodrigues(R1 @ R0.T)
+        angle = math.degrees(float(np.linalg.norm(rv)))
+        n = max(1, math.ceil(math.dist(start_p, xyz) / 5.0), math.ceil(angle / 1.0))
+        from task_skills.chemistry.geometry import matrix_to_euler_zyx
+        seed = list(self.jog.joints if seed is None else seed)
+        for k in range(1, n + 1):
+            Rk, _ = cv2.Rodrigues(rv * k / n)
+            rk = [float(v) for v in matrix_to_euler_zyx((Rk @ R0).tolist())] if k < n else list(rpy)
+            pk = [float(v) for v in start_p + (np.asarray(xyz, float) - start_p) * k / n]
+            seed = self.jog.check(pk, rk, seed)
+        return seed
+
+    def move_pose(self, xyz: Sequence[float], rpy: Sequence[float], label: str) -> None:
+        xyz, rpy = [round(float(v), 3) for v in xyz], [round(float(v), 4) for v in rpy]
+        joints = self.pose_path(xyz, rpy)
+        if self.stop_pressed():
+            raise RuntimeError("操作员停止")
+        self.arm.move(xyz, rpy, joints)
+        self.arm.wait(xyz, rpy, joints, self.stop_pressed)
+        self.jog.xyz, self.jog.rpy, self.jog.joints = list(xyz), list(rpy), list(joints)
+        state = self.arm.settle()
+        self.step("move_pose", label=label, target=[*xyz, *rpy], measured=[round(v, 2) for v in state["pose"]])
+        log_line(f"{label}：到达 {[round(v, 1) for v in xyz]} rpy {[round(v, 2) for v in rpy]}")
+
+    def check_poses(self, poses: Sequence[tuple[Sequence[float], Sequence[float]]]) -> None:
+        """Dry-run a chain of pose moves from the current pose; restores the jog state."""
+        saved = (list(self.jog.xyz), list(self.jog.rpy), list(self.jog.joints))
+        try:
+            for xyz, rpy in poses:
+                joints = self.pose_path(xyz, rpy)
+                self.jog.xyz, self.jog.rpy, self.jog.joints = list(xyz), list(rpy), joints
+        finally:
+            self.jog.xyz, self.jog.rpy, self.jog.joints = saved
+
+    def bulb_blob(self, frame: dict) -> dict[str, Any]:
+        """Blue bulb between the jaws in camera coordinates (median of blue pixels with depth near the pads)."""
+        cam = np.linalg.inv(self.T_tool_camera) @ np.array([*PAD_TOOL, 1.0])
+        uv = self.K @ cam[:3]
+        u, v = uv[0] / uv[2], uv[1] / uv[2]
+        h, w = frame["color"].shape[:2]
+        roi = np.zeros((h, w), bool)
+        x0, x1, y0, y1 = max(0, int(u - 90)), min(w, int(u + 90)), max(0, int(v - 110)), min(h, int(v + 60))
+        roi[y0:y1, x0:x1] = True
+        depth = frame["depth"].astype(np.float32)
+        blue = (blue_mask(frame["color"], 5) > 0) & roi & (depth > 60) & (depth < 300)
+        vs, us = np.nonzero(blue)
+        out: dict[str, Any] = {"pad_px": [round(float(u), 1), round(float(v), 1)], "blue_px": int(blue.sum())}
+        if len(vs) >= 30:
+            pts = backproject(self.K, np.column_stack([us, vs]).astype(float), depth[vs, us])
+            out["cam_xyz"] = [round(float(c), 2) for c in np.median(pts, axis=0)]
+            out["px"] = [round(float(np.median(us)), 1), round(float(np.median(vs)), 1)]
+        view = frame["color"].copy()
+        cv2.rectangle(view, (x0, y0), (x1, y1), (0, 255, 0), 2)
+        view[blue] = (255, 0, 255)
+        if "px" in out:
+            cv2.circle(view, (int(out["px"][0]), int(out["px"][1])), 6, (0, 255, 255), 2)
+        out["image"] = f"blob_{self.frames:02d}.jpg"
+        cv2.imwrite(str(self.out_dir / "frames" / out["image"]), view)
+        self.frames += 1
+        return out
+
+    def centring_error(self, blob: dict) -> dict[str, Any]:
+        if "cam_xyz" not in blob:
+            return {"ok": False, "reason": f"两爪之间看不到捏头（蓝色 {blob['blue_px']} 像素）"}
+        if not CENTRE_REF.exists():
+            return {"ok": None, "reason": "还没有居中参考（centre_ref.json），只记录不判断"}
+        ref = json.loads(CENTRE_REF.read_text(encoding="utf-8"))
+        d = np.asarray(blob["cam_xyz"]) - np.asarray(ref["cam_xyz"])
+        along, across = split_in_jaws(d, self.T_tool_camera)
+        tol = self.args.centre_tol
+        return {"ok": abs(along) <= tol and abs(across) <= tol, "along_mm": round(along, 2),
+                "across_mm": round(across, 2), "tol_mm": tol, "ref": ref.get("source")}
+
+    def axis_grasp(self, guess: list[float], plan: dict, tag: str) -> str:
+        """Tool along the leaning dropper, open only a little, close slowly to touch, check centring,
+        squeeze, (suck,) test-lift 8 mm, check it came along; only then pull out along the axis and
+        turn upright in the air. Any failed check: open, back out along the axis, return "retry"."""
+        a = self.args
+        lean = self.log.get("lean") or {}
+        centre = lean.get("centre") or plan["bulb_xy"]
+        bulb_top = np.array([guess[0], guess[1], guess[2]])
+        u = dropper_axis(bulb_top, centre)
+        tilt = math.degrees(math.acos(float(u[2])))
+        if tilt > a.max_tilt:
+            raise RuntimeError(f"滴管倾斜 {tilt:.1f}° > {a.max_tilt}°，可能认错管口，没有夹")
+        down_rpy = list(self.jog.rpy)
+        rpy = tilted_rpy(down_rpy, u)
+        # Fingertips go grip_depth down the axis from the bulb top, but never below rim + rim_clear
+        # (the vertical plan caps the same way; 23:48 the bulb sat 7 mm lower than at 23:31).
+        grip_len = a.grip_depth
+        if plan["rim_above_table"] is not None:
+            grip_len = min(grip_len, (bulb_top[2] - (TABLE + plan["rim_above_table"] + a.rim_clear)) / float(u[2]) - 0.5)
+        if grip_len < 20.0:
+            raise RuntimeError(f"捏头顶离管口太近，只能夹 {grip_len:.0f} mm 深，没有夹")
+        pad_depth = grip_len + PAD_TOOL[2]                   # bulb top -> pad midpoint along the axis
+        pad = bulb_top - u * pad_depth
+        across_b = across_dir_base(rpy, self.T_tool_camera)
+        offset = 0.0 if a.until == "scan" else stored_across_offset()
+        pad = pad + across_b * offset
+        self.log["pad_across_offset_mm"] = offset
+        grasp = tcp_for_pad(pad, rpy)
+        pre = [float(v) for v in np.asarray(grasp) + u * (grip_len + a.pre_clear)]
+        tips_z = float((np.asarray(grasp) + _tips_offset(rpy))[2])
+        if tips_z < TABLE + plan["rim_above_table"] + a.rim_clear - 0.5 if plan["rim_above_table"] else False:
+            raise RuntimeError(f"指尖会低于管口+{a.rim_clear} mm，没有夹")
+        tip_len = float(np.linalg.norm(pad - np.array([centre[0], centre[1], TABLE + TIP_ABOVE_TABLE_IN_TUBE])))
+        out_len = (TUBE_MOUTH_ABOVE_TABLE + a.carry_clear - TIP_ABOVE_TABLE_IN_TUBE) / float(u[2])
+        out_pad = pad + u * out_len
+        out = tcp_for_pad(out_pad, rpy)
+        upright = tcp_for_pad(out_pad, down_rpy)
+        test = [float(v) for v in np.asarray(grasp) + u * a.test_lift]
+        axis = {"axis_up": [round(float(c), 4) for c in u], "tilt_deg": round(tilt, 2), "tilted_rpy": rpy,
+                "grip_len_mm": round(grip_len, 1),
+                "down_rpy": down_rpy, "pad_point": [round(float(c), 2) for c in pad], "grasp_tcp": grasp,
+                "pre_tcp": pre, "test_tcp": test, "out_tcp": out, "upright_tcp": upright,
+                "tip_from_pad_mm": round(tip_len, 1)}
+        self.log["axis"] = axis
+        log_line(f"沿滴管轴线夹：倾斜 {tilt:.1f}°，夹垫中点 {axis['pad_point']}，抓取 TCP {[round(v, 1) for v in grasp]}")
+        if a.titrate:   # titration after the upright turn: tip hangs tip_len below the pad
+            carry = self.titration_plan(plan["grip_tips_above_table"], down_rpy, tip_below_pad=tip_len)
+            self.log["titration"] = carry
+            log_line(f"滴定计划：{carry}")
+        lifted_z = max(upright[2], self.log["titration"]["carry_z"] if a.titrate else upright[2])
+        lifted = [upright[0], upright[1], lifted_z]
+        chain = [(pre, rpy), (grasp, rpy), (test, rpy), (out, rpy), (upright, down_rpy), (lifted, down_rpy)]
+        if a.titrate:
+            carry = self.log["titration"]
+            chain += [([*carry["flange_xy"], carry["drip_z"]], down_rpy), (lifted, down_rpy), (upright, down_rpy),
+                      (out, rpy), (grasp, rpy)]
+        try:
+            self.check_poses(chain)
+        except Exception as error:  # noqa: BLE001
+            raise RuntimeError(f"沿轴线夹取/拔出/转正/滴加路线够不到（{error}）：没有动夹爪") from error
+        log_line("整条路线（斜下→抓→试提→拔出→空中转正" + ("→烧杯中心→返回" if a.titrate else "") + "）逆解检查通过")
+        # Coaxial jaws close symmetrically, so a wide opening no longer pushes the bulb sideways; a narrow
+        # one hits it on the way down (23:58: 19 mm knocked the bulb). Open to --axis-open.
+        open_code = int(min(255, round(max(a.bulb_width + 2 * a.jaw_margin, a.axis_open) / MM_PER_CODE)))
+        touch_code = int(round((a.bulb_width + 2.0 * a.touch_gap) / MM_PER_CODE))
+        plan.update(pre_close_code=open_code, touch_code=touch_code, axis=True)
+        hover_back = list(self.jog.xyz)
+
+        def back_out(reason: str) -> str:
+            self.grip(open_code, 5, f"张开（{reason}）")
+            self.straight(pre, "沿轴线退回")
+            self.move_pose(hover_back, down_rpy, "转回竖直、回到捏头上方")
+            # fully open: half-open pads in the wrist depth read as a "tube rim" ~200 mm up (01:07)
+            self.grip(GRIPPER_OPEN, 10, "全开")
+            log_line(f"本次不提起：{reason}")
+            return "retry"
+
+        self.move_pose(pre, rpy, f"倾斜 {tilt:.1f}° 到滴管轴线上方")
+        self.grip(open_code, 5, f"张开到 {open_code * MM_PER_CODE:.0f} mm")
+        pre_frame = self.camera.grab(flush=3, require_fresh_pair=True)
+        cv2.imwrite(str(self.out_dir / "frames" / f"pre_open{tag}.png"), pre_frame["color"])
+        self.side_frames(f"pre{tag}")
+        if a.until == "scan":
+            return self.scan_across(pre, grasp, rpy, down_rpy, u, across_b, open_code, touch_code, hover_back, tag)
+        self.straight(grasp, "沿轴线下降到抓取位置（张开）")
+        err = {"ok": None}
+        for k in range(1, a.centre_tries + 2):
+            time.sleep(0.3)
+            frame = self.camera.grab(flush=3, require_fresh_pair=True)
+            cv2.imwrite(str(self.out_dir / "frames" / f"open_centring{tag}_{k}.png"), frame["color"])
+            blob = self.bulb_blob(frame)
+            err = self.centring_error(blob)
+            self.step("open_centring", attempt=k, blob=blob, centring=err)
+            self.log.setdefault("open_centring", []).append({"blob": blob, "centring": err})
+            log_line(f"张开时居中检查（第 {k} 次）：{err}")
+            if err.get("ok") is not False or "across_mm" not in err:
+                break
+            if k > a.centre_tries:
+                break
+            fix = across_b * float(np.clip(err["across_mm"], -a.max_centre_shift, a.max_centre_shift))
+            grasp = [float(v) for v in np.asarray(grasp) + fix]
+            pre = [float(v) for v in np.asarray(pre) + fix]
+            test = [float(v) for v in np.asarray(test) + fix]
+            out = [float(v) for v in np.asarray(out) + fix]
+            upright = [float(v) for v in np.asarray(upright) + fix]
+            lifted = [float(v) for v in np.asarray(lifted) + fix]
+            axis.update(grasp_tcp=grasp, pre_tcp=pre, test_tcp=test, out_tcp=out, upright_tcp=upright)
+            self.straight(grasp, f"沿夹垫宽度方向修正 {err['across_mm']:+.1f} mm")
+        if err.get("ok") is False:
+            return back_out(err.get("reason") or f"张开时捏头不居中（沿宽度 {err.get('across_mm')} mm）")
+        if err.get("ok") is None and not a.allow_no_ref and a.until != "touch":
+            return back_out("没有居中参考，不自动合爪（先 --until scan）")
+        self.grip(touch_code, a.close_speed, "慢合到贴住捏头", timeout_s=25.0)
+        time.sleep(0.5)
+        touch = self.camera.grab(flush=3, require_fresh_pair=True)
+        cv2.imwrite(str(self.out_dir / "frames" / f"touch{tag}.png"), touch["color"])
+        blob = self.bulb_blob(touch)
+        err = self.centring_error(blob)
+        self.step("touch", blob=blob, centring=err)
+        self.log.setdefault("touch", []).append({"blob": blob, "centring": err})
+        (self.out_dir / "touch_candidate.json").write_text(json.dumps(
+            {"cam_xyz": blob.get("cam_xyz"), "px": blob.get("px"), "source": str(self.out_dir)}, indent=2), encoding="utf-8")
+        log_line(f"贴住后：捏头像素 {blob.get('px')}、相机坐标 {blob.get('cam_xyz')}（蓝色 {blob['blue_px']}）；居中检查 {err}")
+        self.side_frames(f"touch{tag}")
+        if a.until == "touch":
+            log_line(f"只做到贴住：保持 {a.touch_hold_s:.0f} s")
+            time.sleep(a.touch_hold_s)
+            back_out("只做到贴住")
+            self.straight([self.jog.xyz[0], self.jog.xyz[1], TABLE + a.hover], "回到悬停高度")
+            self.restore_yaw(self.start_pose[3:6])
+            self.straight(self.start_pose[:3], "直线回拍照位")
+            return "只做到贴住，已张开回拍照位（touch_candidate.json 可存为居中参考）"
+        if not blob.get("cam_xyz"):
+            return back_out("贴住后两爪之间看不到捏头")
+        fb = self.grip(plan["close_code"], a.close_speed, "捏紧", timeout_s=25.0)
+        held_code = fb.get("final")
+        if a.suck:
+            sucked = self.grip(a.suck_code, 2, "松一点吸液")
+            time.sleep(a.suck_wait)
+            held_code = sucked.get("final")
+            self.log["suck"] = {"squeezed_code": fb.get("final"), "released_code": held_code, "wait_s": a.suck_wait}
+        before = self.camera.grab(flush=3, require_fresh_pair=True)
+        b0 = self.bulb_blob(before)
+        self.log["grasp"] = {"pose": [*self.jog.xyz, *self.jog.rpy], "held_code": held_code}
+        self.save()
+        self.straight(test, f"沿轴线试提 {a.test_lift:.0f} mm（管尖仍在管里）")
+        time.sleep(0.3)
+        after = self.camera.grab(flush=3, require_fresh_pair=True)
+        b1 = self.bulb_blob(after)
+        code_now = int(self.arm.gripper_position())
+        moved = (None if "cam_xyz" not in b0 or "cam_xyz" not in b1
+                 else float(np.linalg.norm(np.asarray(b1["cam_xyz"]) - np.asarray(b0["cam_xyz"]))))
+        ok = (moved is not None and moved <= a.hold_tol and b1["blue_px"] >= 0.5 * b0["blue_px"]
+              and abs(code_now - int(held_code)) <= 2)
+        hold = {"blob_before": b0, "blob_after": b1, "moved_mm": None if moved is None else round(moved, 2),
+                "code_before": held_code, "code_after": code_now, "held": ok}
+        self.log["hold_test"] = hold
+        self.log.setdefault("attempts", []).append({"attempt": self.attempt_no, "axis": axis, "touch": err, "hold": hold})
+        log_line(f"试提检查：捏头相对夹爪移动 {hold['moved_mm']} mm（≤{a.hold_tol}），蓝色 {b0['blue_px']}→{b1['blue_px']}，"
+                 f"夹爪 {held_code}→{code_now}：{'夹稳' if ok else '没夹稳'}")
+        if not ok:
+            self.straight(grasp, "放回试提前位置")
+            return back_out("试提时没夹稳")
+        self.straight(out, "沿轴线拔出试管")
+        self.move_pose(upright, down_rpy, f"空中以夹持点为中心转回竖直（{tilt:.1f}°）")
+        if lifted[2] > upright[2] + 0.5:
+            self.straight(lifted, "竖直升到搬运高度")
+        lifted_frame = self.camera.grab(flush=3, require_fresh_pair=True)
+        cv2.imwrite(str(self.out_dir / "frames" / f"lifted{tag}.png"), lifted_frame["color"])
+        self.vertical_overlay(lifted_frame)
+        self.log["lifted_pose"] = [*self.jog.xyz, *self.jog.rpy]
+        self.log["vertical_top_z"] = self.jog.xyz[2]
+        self.log["held_check"] = {"held": True, "by": "test lift"}
+        self.save()
+        self.camera.pause()
+        self.side_frames("lifted")
+        return "提起"
+
+    def scan_across(self, pre, grasp, rpy, down_rpy, u, across_b, open_code, touch_code, hover_back, tag) -> str:
+        """Find where the real pad centre is across the pad width: touch the bulb (never squeeze) at
+        shifts along across_b and watch the front C920. Centred = the bulb hidden behind the near V
+        finger (least visible blue). Saves the offset and the wrist touch reference at that shift."""
+        from chem_demo.cameras import grab_c920 as _grab
+
+        def grab_c920():
+            # The C920 stalled (V4L2 select timeout) while the wrist D405 streamed: pause it, retry.
+            self.camera.pause()
+            try:
+                for k in range(3):
+                    try:
+                        return _grab(1280, 720, 1.0)
+                    except Exception as error:  # noqa: BLE001
+                        log_line(f"  正面 C920 第 {k + 1} 次取图失败：{error}")
+                raise RuntimeError("正面 C920 连续 3 次取图失败")
+            finally:
+                self.camera.resume()
+        a = self.args
+        folder = self.out_dir / "scan"
+        folder.mkdir(exist_ok=True)
+        ref_img = grab_c920()
+        cv2.imwrite(str(folder / "front_open.png"), ref_img)
+        hsv = cv2.cvtColor(ref_img, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, (85, 80, 60), (115, 255, 255))
+        n, lab, st, ce = cv2.connectedComponentsWithStats(mask)
+        comps = [i for i in range(1, n) if st[i, 4] >= 80]
+        if not comps:
+            raise RuntimeError("正面 C920 里没看到蓝色捏头，无法扫描")
+        best = max(comps, key=lambda i: st[i, 4] if 800 < ce[i][0] < 1170 and ce[i][1] < 400 else -1)
+        x, y, w, h = st[best, :4]
+        roi = (max(0, x - 70), max(0, y - 70), x + w + 70, y + h + 70)
+        log_line(f"正面捏头区域 {roi}，张开时蓝色 {front_blue(ref_img, roi)} 像素")
+        results = []
+        for off in np.arange(a.scan_range[0], a.scan_range[1] + 1e-6, a.scan_step):
+            shift = across_b * float(off)
+            g = [float(v) for v in np.asarray(grasp) + shift]
+            pr = [float(v) for v in np.asarray(pre) + shift]
+            self.straight(pr, f"扫描 {off:+.0f} mm：移到轴线上方")
+            self.straight(g, f"扫描 {off:+.0f} mm：沿轴线下降（夹爪张开，不碰捏头）")
+            time.sleep(0.4)
+            wrist = self.camera.grab(flush=3, require_fresh_pair=True)
+            front = grab_c920()
+            blob = self.bulb_blob(wrist)
+            vis = front_blue(front, roi)
+            name = f"{off:+05.1f}".replace("+", "p").replace("-", "m")
+            cv2.imwrite(str(folder / f"front_{name}.png"), front[roi[1]:roi[3], roi[0]:roi[2]])
+            cv2.imwrite(str(folder / f"wrist_{name}.png"), wrist["color"])
+            results.append({"offset_mm": round(float(off), 1), "front_blue": vis, "wrist_blob": blob,
+                            "gripper": int(self.arm.gripper_position())})
+            log_line(f"  偏移 {off:+.0f} mm：正面可见蓝色 {vis}，腕部蓝色 {blob['blue_px']}，夹爪 {results[-1]['gripper']}")
+            self.straight(pr, "沿轴线退回")
+            self.log["scan"] = {"roi": [int(v) for v in roi], "results": results}
+            self.save()
+        vals = np.array([r["front_blue"] for r in results], float)
+        offs = np.array([r["offset_mm"] for r in results], float)
+        low = vals <= vals.min() + max(15.0, 0.15 * (vals.max() - vals.min()))
+        if low[0] or low[-1]:
+            # hidden at a scan end: the hidden band is not bounded, its middle is unknown
+            self.log["scan"]["unbounded"] = True
+        centre = float(offs[low].mean())
+        self.log["scan"]["centre_offset_mm"] = centre
+        log_line(f"扫描结果：可见蓝色最少的偏移 {offs[low].tolist()} -> 居中偏移 {centre:+.1f} mm")
+        # confirm at the centre, keep that touch as the wrist reference
+        shift = across_b * centre
+        g = [float(v) for v in np.asarray(grasp) + shift]
+        pr = [float(v) for v in np.asarray(pre) + shift]
+        self.straight(pr, f"居中偏移 {centre:+.1f} mm：移到轴线上方")
+        self.straight(g, "沿轴线下降（张开）")
+        time.sleep(0.4)
+        wrist = self.camera.grab(flush=3, require_fresh_pair=True)
+        front = grab_c920()
+        blob = self.bulb_blob(wrist)
+        vis = front_blue(front, roi)
+        cv2.imwrite(str(folder / "front_centre.png"), front)
+        cv2.imwrite(str(folder / "wrist_centre.png"), wrist["color"])
+        self.log["scan"]["confirm"] = {"front_blue": vis, "wrist_blob": blob}
+        log_line(f"居中确认：正面可见蓝色 {vis}（最少 {int(vals.min())}，最多 {int(vals.max())}）")
+        self.straight(pr, "沿轴线退回")
+        self.move_pose(hover_back, down_rpy, "转回竖直、回到捏头上方")
+        self.straight([self.jog.xyz[0], self.jog.xyz[1], TABLE + a.hover], "回到悬停高度")
+        self.restore_yaw(self.start_pose[3:6])
+        self.straight(self.start_pose[:3], "直线回拍照位")
+        contrast = vals.max() - vals.min()
+        if self.log["scan"].get("unbounded"):
+            self.save()
+            return (f"扫描完成但看不到被挡住区间的另一端（最少的偏移 {offs[low].tolist()} 在扫描边上），"
+                    f"没有保存；请把 --scan-range 往那一侧扩大")
+        if contrast < 40 or "cam_xyz" not in blob:
+            self.save()
+            return f"扫描完成但不可信（正面可见蓝色变化只有 {contrast:.0f} 像素或腕部没看到捏头），没有保存"
+        PAD_ACROSS.write_text(json.dumps({"offset_mm": round(centre, 2), "run": str(self.out_dir),
+                                          "saved": datetime.now().isoformat(timespec="seconds")}, indent=2), encoding="utf-8")
+        CENTRE_REF.write_text(json.dumps({"cam_xyz": blob["cam_xyz"], "px": blob.get("px"), "jaws": "open",
+                                          "source": f"scan {self.out_dir}", "offset_mm": round(centre, 2)}, indent=2),
+                              encoding="utf-8")
+        self.save()
+        return f"扫描完成：夹垫中心沿宽度方向偏 {centre:+.1f} mm，已保存偏移和腕部居中参考"
+
+    def put_back_axis(self, saved: dict) -> str:
+        ax = saved["axis"]
+        here = list(self.jog.xyz)
+        lifted = saved["lifted_pose"]
+        if math.dist(here, lifted[:3]) > 3.0:
+            raise RuntimeError(f"右臂不在提起位置（差 {math.dist(here, lifted[:3]):.1f} mm），不自动放回")
+        if math.dist(here, ax["upright_tcp"]) > 0.5:
+            self.straight(ax["upright_tcp"], "放回：降到转正位置")
+        self.move_pose(ax["out_tcp"], ax["tilted_rpy"], "放回：空中转到滴管原来的倾斜")
+        self.straight(ax["grasp_tcp"], "放回：沿轴线插回试管")
+        self.grip(saved["plan"]["pre_close_code"], 5, "松开")
+        self.straight(ax["pre_tcp"], "沿轴线退出")
+        self.grip(GRIPPER_OPEN, 10, "张开")
+        hover = [ax["pre_tcp"][0], ax["pre_tcp"][1], TABLE + self.args.hover]
+        self.move_pose(hover, ax["down_rpy"], "转回竖直、升到悬停高度")
+        self.restore_yaw(saved["start_pose"][3:6])
+        self.straight(saved["start_pose"][:3], "直线回拍照位")
+        return "已放回"
+
+    def bulb_in_jaws(self, frame: dict) -> dict[str, Any]:
+        """Bulb position between the nearly closed jaws: blue pixels with depth around the pad midpoint,
+        back-projected to the base and split into along-the-closing-axis / across (along the pad width).
+        Across is what the 11-30 grasp got wrong: the bulb ended at the pad edge, half outside."""
+        pose = [*self.jog.xyz, *self.jog.rpy]
+        T = pose_matrix(pose) @ self.T_tool_camera
+        cam = np.linalg.inv(self.T_tool_camera) @ np.array([3.0, 0.0, -16.0, 1.0])
+        uv = self.K @ cam[:3]
+        u, v = uv[0] / uv[2], uv[1] / uv[2]
+        h, w = frame["color"].shape[:2]
+        roi = np.zeros((h, w), bool)
+        x0, x1, y0, y1 = max(0, int(u - 90)), min(w, int(u + 90)), max(0, int(v - 110)), min(h, int(v + 50))
+        roi[y0:y1, x0:x1] = True
+        depth = frame["depth"].astype(np.float32)
+        blue = (blue_mask(frame["color"], 5) > 0) & roi & (depth > 60) & (depth < 300)
+        out: dict[str, Any] = {"pad_px": [round(float(u), 1), round(float(v), 1)], "roi": [x0, y0, x1, y1],
+                               "blue_px": int(blue.sum())}
+        view = frame["color"].copy()
+        cv2.rectangle(view, (x0, y0), (x1, y1), (0, 255, 0), 2)
+        view[blue] = (255, 0, 255)
+        cv2.circle(view, (int(u), int(v)), 6, (0, 255, 255), 2)
+        cv2.imwrite(str(self.out_dir / "frames" / f"centring_{self.frames:02d}.jpg"), view)
+        self.frames += 1
+        if out["blue_px"] < 15:
+            return {**out, "ok": False, "reason": "两爪之间看不到捏头（蓝色像素太少）"}
+        vs, us = np.nonzero(blue)
+        pts = transform(T, backproject(self.K, np.column_stack([us, vs]).astype(float), depth[vs, us]))
+        centre = np.median(pts[:, :2], axis=0)
+        pad = np.array(self.jog.xyz[:2]) + pad_offset_xy(self.jog.rpy)
+        jaw = jaw_axis_xy(self.jog.rpy, self.T_tool_camera)
+        across_dir = np.array([-jaw[1], jaw[0]])
+        d = centre - pad
+        out.update(ok=True, bulb_xy=[round(float(c), 2) for c in centre], pad_xy=[round(float(c), 2) for c in pad],
+                   along_mm=round(float(d @ jaw), 2), across_mm=round(float(d @ across_dir), 2),
+                   across_dir=[round(float(c), 4) for c in across_dir])
+        return out
+
+    def close_centred(self, plan: dict, centre_xy: list[float], grasp_z: float, tag: str) -> dict:
+        """Two-step close: slowly to just around the bulb (pushes a leaning bulb upright without
+        squeezing), look whether it sits in the middle of the pads, re-centre if not, then squeeze.
+        11-30: one fast close from 64 mm dragged the tube along and pinched the bulb at the pad edge."""
+        a = self.args
+        touch = int(round((a.bulb_width + 2.0 * a.touch_gap) / MM_PER_CODE))
+        for k in range(1, a.centre_tries + 2):
+            self.grip(touch, a.close_speed, f"慢合到贴住捏头（第 {k} 次）", timeout_s=25.0)
+            time.sleep(0.5)
+            frame = self.camera.grab(flush=3, require_fresh_pair=True)
+            cv2.imwrite(str(self.out_dir / "frames" / f"grasp_touch{tag}_{k}.png"), frame["color"])
+            seen = self.bulb_in_jaws(frame)
+            self.step("centring", attempt=k, **seen)
+            self.log.setdefault("centring", []).append(seen)
+            if not seen.get("ok"):
+                self.grip(plan["pre_close_code"], 5, "张开（没看到捏头）")
+                raise RuntimeError(f"贴住后{seen['reason']}，已张开，没有夹")
+            log_line(f"  捏头在两爪间：沿合拢方向 {seen['along_mm']:+.1f} mm，沿夹垫宽度方向 {seen['across_mm']:+.1f} mm"
+                     f"（蓝色 {seen['blue_px']} 像素）")
+            if abs(seen["across_mm"]) <= a.max_centre_off:
+                break
+            if k > a.centre_tries:
+                self.grip(plan["pre_close_code"], 5, "张开（捏头不居中）")
+                raise RuntimeError(f"捏头偏离夹垫中线 {seen['across_mm']:+.1f} mm，重新对准 {a.centre_tries} 次后仍超过 "
+                                   f"{a.max_centre_off} mm，已张开，没有夹")
+            shift = max(-a.max_centre_shift, min(a.max_centre_shift, seen["across_mm"]))
+            step = np.array(seen["across_dir"]) * shift
+            self.grip(plan["pre_close_code"], 5, "张开，重新对准")
+            target = [self.jog.xyz[0] + float(step[0]), self.jog.xyz[1] + float(step[1]), grasp_z]
+            self.straight(target, f"沿夹垫宽度方向平移 {shift:+.1f} mm 使捏头居中")
+        return self.grip(plan["close_code"], a.close_speed, "捏紧", timeout_s=25.0)
 
     def _last_look(self) -> dict[str, Any]:
         return [s for s in self.log["steps"] if s["step"] == "look"][-1]
@@ -706,9 +1326,19 @@ class DropperPick:
             log_line(f"正面 C920 取图失败：{error}")
 
     def put_back(self, saved: dict) -> str:
+        if saved.get("axis") and saved.get("plan", {}).get("axis"):
+            here = list(self.jog.xyz)
+            drip_pose = saved.get("drip_pose")
+            if drip_pose and math.dist(here, drip_pose[:3]) <= 3.0:
+                self.straight(list(saved["lifted_pose"][:3]), "放回：先从烧杯上方移回试管上方")
+            return self.put_back_axis(saved)
         grasp = saved["grasp"]
         lifted = saved["lifted_pose"]
         here = list(self.jog.xyz)
+        drip_pose = saved.get("drip_pose")
+        if drip_pose and math.dist(here, drip_pose[:3]) <= 3.0 and math.dist(here, lifted[:3]) > 3.0:
+            self.straight(list(lifted[:3]), "放回：先从烧杯上方平移回试管正上方")
+            here = list(self.jog.xyz)
         if math.dist(here, lifted[:3]) > 3.0:
             raise RuntimeError(f"右臂不在上次提起的位置（差 {math.dist(here, lifted[:3]):.1f} mm），不自动放回")
         gx, gy, gz = grasp["pose"][:3]
@@ -781,7 +1411,9 @@ def build_parser() -> argparse.ArgumentParser:
                       help="原地滴加：从当前夹爪值起每滴再捏紧 --drip-step 码，共 --drips 滴，中间不松（手里须有吸了水的滴管）")
     mode.add_argument("--go-home", action="store_true",
                       help="手里没有滴管时用：张开夹爪、转回原朝向、直线回拍照位（右臂须在悬停高度以上）")
-    p.add_argument("--until", choices=("look", "lift"), default="lift")
+    p.add_argument("--until", choices=("look", "touch", "scan", "lift"), default="lift")
+    p.add_argument("--scan-range", type=float, nargs=2, default=(-24.0, 0.0), help="--until scan：扫描偏移范围 mm")
+    p.add_argument("--scan-step", type=float, default=3.0, help="--until scan：步长 mm")
     p.add_argument("--speed", type=int, default=10, help="直线速度 %%（1-10）")
     p.add_argument("--bulb-xy", type=float, nargs=2, help="跳过顶部相机，直接给粗位置（右臂基座 mm）")
     p.add_argument("--hover", type=float, default=200.0, help="高位对准时指尖离台面 mm")
@@ -790,12 +1422,28 @@ def build_parser() -> argparse.ArgumentParser:
                    help="合爪时指尖在捏头顶下方 mm（受管口限制）。11-25 16:27 用 30 时捏头落在三角夹垫窄尖处，提起滑脱")
     p.add_argument("--rim-clear", type=float, default=8.0, help="合爪时指尖至少高出管口 mm")
     p.add_argument("--bulb-width", type=float, default=11.0, help="捏头直径 mm（蓝色只看到一部分，先用估计值）")
-    p.add_argument("--jaw-margin", type=float, default=12.0, help="预合时每侧余量 mm")
+    p.add_argument("--jaw-margin", type=float, default=4.0,
+                   help="预合时每侧余量 mm（11-30 前为 12：张到 64 mm，合爪时把试管带偏）")
+    p.add_argument("--touch-gap", type=float, default=2.0, help="第一步慢合时每侧离捏头的间隙 mm")
+    p.add_argument("--push-straighten", dest="axis_grasp", action="store_false",
+                   help="用旧的“推正”抓法（默认是沿滴管轴线斜着夹）")
+    p.add_argument("--axis-open", type=float, default=36.0, help="沿轴线下降时夹爪张开 mm（19 时撞到捏头）")
+    p.add_argument("--max-tilt", type=float, default=12.0, help="滴管倾斜超过此角度视为认错 deg")
+    p.add_argument("--centre-tol", type=float, default=1.5, help="贴住后捏头偏离居中参考的上限 mm")
+    p.add_argument("--allow-no-ref", action="store_true", help="没有居中参考时也继续（不建议）")
+    p.add_argument("--test-lift", type=float, default=8.0, help="捏紧后沿轴线试提 mm（管尖仍在管里）")
+    p.add_argument("--hold-tol", type=float, default=4.0, help="试提时捏头相对夹爪允许移动 mm")
+    p.add_argument("--touch-hold-s", type=float, default=25.0, help="--until touch 时贴住后停留秒数")
+    mode.add_argument("--save-centre-ref", type=Path, help="把某次 --until touch 的 touch_candidate.json 存为居中参考")
+    p.add_argument("--close-speed", type=int, default=1, help="合爪速度（1-10），慢一点让滴管绕管尖转正而不是推走试管")
+    p.add_argument("--max-centre-off", type=float, default=3.0, help="捏头偏离夹垫中线超过此值就重新对准 mm")
+    p.add_argument("--max-centre-shift", type=float, default=8.0, help="单次重新对准的最大平移 mm")
+    p.add_argument("--centre-tries", type=int, default=5, help="张开时捏头不居中，原高度横向修正再看的最多次数")
     p.add_argument("--squeeze", type=float, default=7.0,
                    help="合爪目标比捏头宽度小这么多 mm（11 mm 捏头夹到约 4 mm；4 时夹到 6.8 mm，提起滑脱过一次）")
     p.add_argument("--lift", type=float, default=160.0,
                    help="竖直提起 mm（11-25 实测 130 时管尖只高出管口几 mm，留 3 cm 余量）")
-    p.add_argument("--attempts", type=int, default=2, help="提起后滴管仍在管里时，张开重新对准再抓，总次数")
+    p.add_argument("--attempts", type=int, default=3, help="提起后滴管仍在管里时，张开重新对准再抓，总次数")
     p.add_argument("--suck", action="store_true", help="合爪捏紧后松到 --suck-code 吸液，再提起（管尖须在水里）")
     p.add_argument("--suck-code", type=int, default=SUCK_CODE,
                    help=f"吸液时夹爪松到的码值（默认 {SUCK_CODE} ≈ {SUCK_CODE * 91.6 / 255:.1f} mm；合紧时停在约 14）")
@@ -805,6 +1453,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--drips", type=int, default=5, help="滴数")
     p.add_argument("--drip-dwell", type=float, default=1.5, help="每滴后停留秒数")
     p.add_argument("--drip-speed", type=int, default=2, help="夹爪速度（1-10，慢一点容易出单滴）")
+    p.add_argument("--titrate", action="store_true",
+                   help="与 --live 一起用：夹起时吸水，平移到烧杯上方滴加，再放回原管、回拍照位（与 --preflight 一起用：查整条路线）")
+    p.add_argument("--beaker-xy", type=float, nargs=2, default=(-297.0, -388.0),
+                   help="目标烧杯轴线（右臂基座 mm）；默认 11-30 顶部相机测得的 250 ml 烧杯")
+    p.add_argument("--beaker-rim", type=float, default=95.0, help="烧杯口离台面 mm（250 ml 约 95）")
+    p.add_argument("--beaker-radius", type=float, default=34.0, help="烧杯口半径 mm")
+    p.add_argument("--drip-offset", type=float, default=0.0, help="滴加点从烧杯轴线往右臂底座方向偏 mm（默认 0 = 正中）")
+    p.add_argument("--carry-clear", type=float, default=20.0, help="平移时管尖高出管口/杯口 mm")
     p.add_argument("--no-straighten", dest="straighten", action="store_false",
                    help="不做扶正（夹爪不转向、对准捏头而不是管口圆心）")
     p.add_argument("--align-min", type=float, default=2.0, help="捏头偏离管口圆心小于此值就不转向/不平移 mm")
@@ -832,6 +1488,27 @@ def _stop():
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.save_centre_ref:
+        src = args.save_centre_ref
+        src = src / "touch_candidate.json" if src.is_dir() else src
+        data = json.loads(src.read_text(encoding="utf-8"))
+        if not data.get("cam_xyz"):
+            raise SystemExit(f"{src} 里没有捏头坐标")
+        data["saved"] = datetime.now().isoformat(timespec="seconds")
+        CENTRE_REF.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"居中参考已存：{CENTRE_REF} <- {src}")
+        return 0
+    if args.until in ("touch", "scan") and not args.live:
+        raise SystemExit("--until touch 只能和 --live 一起用")
+    if args.titrate:
+        if not (args.live or args.preflight):
+            raise SystemExit("--titrate 只能和 --live 或 --preflight 一起用")
+        if args.until != "lift":
+            raise SystemExit("--titrate 不能和 --until 一起用")
+        args.suck = True
+        # Lift = carry height above the grasp (the tip clears the tube mouth / beaker rim): the
+        # preflight's generic lift check then uses the same height as the titration.
+        args.lift = max(args.beaker_rim, TUBE_MOUTH_ABOVE_TABLE) + args.carry_clear - TIP_ABOVE_TABLE_IN_TUBE
     from chem_demo.bottle_observation import read_passive_robot_state
     from chem_demo.run_neck_pick import NeckArm
     from chem_demo.stations import near_photo
@@ -841,7 +1518,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     states = {a: read_passive_robot_state(profile["arms"][a]["ip"]) for a in ("right", "left")}
     tag = ("preflight" if args.preflight else "putback" if args.put_back else "gohome" if args.go_home
            else "drip" if args.drip
-           else f"live-{args.until}")
+           else "live-lift-titrate" if args.titrate else f"live-{args.until}")
     out_dir = DATA / f"{tag}-{datetime.now():%Y%m%d_%H%M%S}"
     out_dir.mkdir(parents=True, exist_ok=True)
     log_line(f"记录目录 {out_dir}")
@@ -906,6 +1583,39 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if turn == 0.0:
                         raise
             pick.jog.rpy = base_rpy
+            if args.titrate:
+                tips = ASSUMED_BULB_TOP - args.grip_depth
+                for turn in ((0.0, 45.0, 90.0, -45.0, -90.0) if args.straighten else (0.0,)):
+                    rpy = [base_rpy[0], base_rpy[1], base_rpy[2] + turn]
+                    carry = pick.titration_plan(tips, rpy)
+                    try:
+                        seed = list(hover_joints)
+                        for k in range(1, max(1, math.ceil(abs(turn) / 5.0)) + 1):
+                            part = [base_rpy[0], base_rpy[1], base_rpy[2] + turn * k / max(1, math.ceil(abs(turn) / 5.0))]
+                            seed = pick.jog.check(list(hover), part, seed)
+                        pick.jog.rpy, pick.jog.xyz, pick.jog.joints = rpy, list(hover), seed
+                        cz = carry["carry_z"]
+                        dz = carry["drip_z"]
+                        pick.jog.check_route([[*coarse["xy"], grasp_z], [*coarse["xy"], cz],
+                                              [*carry["flange_xy"], dz], [*coarse["xy"], cz], [*coarse["xy"], grasp_z]])
+                        top = dz
+                        while True:   # margin above the carry height at the drip point
+                            try:
+                                pick.arm.plan([*carry["flange_xy"], top + 2.0], rpy, pick.jog.joints)
+                                top += 2.0
+                                if top > dz + 80:
+                                    break
+                            except RuntimeError:
+                                break
+                        log_line(f"滴定 夹爪转 {turn:+.0f}°：抓取 -> 提到 Z={cz:.0f}（管尖离台面约 "
+                                 f"{carry['tip_above_table_carrying']:.0f}）-> 斜向下到烧杯中心上方 {carry['flange_xy']} Z={dz:.0f}"
+                                 f"（管尖高出杯口 {carry['tip_above_rim_at_drip']:.0f}）-> 回来 -> 放回 可达；滴加点上方余量 ≥{top - dz:.0f} mm")
+                        pick.log.setdefault("titration_preflight", []).append({"turn": turn, **carry, "margin_mm": top - dz})
+                    except Exception as error:  # noqa: BLE001 - report every yaw
+                        log_line(f"滴定 夹爪转 {turn:+.0f}°：不可达 —— {error}")
+                        if turn == 0.0:
+                            raise
+                pick.jog.rpy = base_rpy
             pick.jog.xyz, pick.jog.joints = list(hover), list(hover_joints)
             pick.jog.check_route([list(pick.start_pose[:3])])
             log_line("从悬停点直线回拍照位可达")
@@ -974,6 +1684,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         pick = DropperPick(arm, args, out_dir, stop_pressed=_stop)
         result = pick.run(coarse)
         code = 0
+        if args.titrate:
+            if result != "提起":
+                code = 1
+                result = f"{result}：没有去滴加（右臂停在提起位置）"
+            else:
+                result = pick.titrate()
     except Exception as error:  # noqa: BLE001 - report, keep the arm where it stopped, then disable
         result, code = f"中止：{type(error).__name__}: {error}", 1
         log_line(f"已中止，机械臂停在当前位置：{error}")
