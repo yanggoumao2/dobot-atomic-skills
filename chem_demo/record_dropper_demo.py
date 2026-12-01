@@ -20,17 +20,17 @@ from pathlib import Path
 
 from chem_demo.run_dropper import DATA
 from chem_demo.run_handoff import RECORDER_OPEN_DELAY_MS, _stop_recording
+from chem_demo.cameras import c920_input, ffmpeg_exe
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def _start_recording(out: Path):
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = ffmpeg_exe()
     if ffmpeg is None:
         raise RuntimeError("找不到 ffmpeg，无法录像")
     start_ms = time.time() * 1000.0 + RECORDER_OPEN_DELAY_MS
-    process = subprocess.Popen([ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "dshow", "-rtbufsize", "200M",
-                                "-video_size", "1280x720", "-framerate", "30", "-i", "video=HD Pro Webcam C920",
+    process = subprocess.Popen([ffmpeg, "-hide_banner", "-loglevel", "error", *c920_input(1280, 720, 30),
                                 "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-y", str(out)],
                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return process, start_ms
@@ -76,7 +76,7 @@ def main() -> int:
                     "--video", str(video), "--start-ms", str(start_ms), "--out", str(out)],
                    check=True, timeout=900, cwd=str(ROOT))
     fast = session / "dropper_side_by_side_3x.mp4"
-    subprocess.run([shutil.which("ffmpeg") or "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(out),
+    subprocess.run([ffmpeg_exe() or "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(out),
                     "-filter:v", "setpts=PTS/3", "-an", "-c:v", "libx264", "-crf", "23", "-pix_fmt", "yuv420p",
                     "-r", "30", str(fast)], check=True, timeout=600)
     print(f"对比视频：{out}\n3 倍速：{fast}", flush=True)

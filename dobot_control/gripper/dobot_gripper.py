@@ -30,8 +30,9 @@ class DobotGripper:
     def __init__(self, port: str, id_name: int, servo_pos: list):
         """Constructor."""
         self.socket = None
+        from dobot_control.gripper.port_map import resolve_port
         self.port = port
-        self._portHandler = PortHandler(port)
+        self._portHandler = PortHandler(resolve_port(port))
         self._packHandler = protocol_packet_handler(portHandler=self._portHandler,
                                                     protocol_end=0)  # SCServo bit end(STS/SMS=0, SCS=1)
         # self._packHandler.write2ByteTxRx()
@@ -62,6 +63,22 @@ class DobotGripper:
 
     def set_latency_timer(self):
         if os.name == "nt":
+            return
+        from dobot_control.gripper.port_map import resolve_port
+        resolved = resolve_port(self.port)
+        if resolved != self.port:
+            # A COMn name mapped to /dev/serial/by-id/...: the sysfs entry is the real ttyUSBn. Do not
+            # sudo here (chem-demo host): the 16 ms default only slows feedback; the jaw waits poll at 100 ms.
+            name = os.path.basename(os.path.realpath(resolved))
+            path = f"/sys/bus/usb-serial/devices/{name}/latency_timer"
+            try:
+                with open(path) as f:
+                    if f.read().strip() == "1":
+                        return
+                with open(path, "w") as f:
+                    f.write("1")
+            except OSError as error:
+                print(f"[gripper] {path} 未改成 1 ms（{error}），保持默认", file=sys.stderr)
             return
         _port_name = self.port.split("/")[-1]
         free_limit_and_set_one(f"/sys/bus/usb-serial/devices/{_port_name}/latency_timer")

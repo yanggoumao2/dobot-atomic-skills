@@ -26,6 +26,7 @@ import cv2
 import numpy as np
 
 from chem_demo.make_demo_video import TILE, Event, HIGHLIGHT_S, _tile_image, caption, fit
+from chem_demo.cameras import cjk_font, ffmpeg_exe
 
 TILES = [
     ("top", "顶视 · 捏头定位", (1280, 0)),
@@ -169,7 +170,7 @@ def build(session: Path, video: Path, start_ms: float, out: Path) -> Path:
     writer.release()
     import shutil
     import subprocess
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = ffmpeg_exe()
     if ffmpeg:
         subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(raw), "-c:v", "libx264",
                         "-pix_fmt", "yuv420p", "-crf", "23", str(out)], check=True)

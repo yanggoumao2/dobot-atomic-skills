@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +23,9 @@ DETECTOR_ID = "IDEA-Research/grounding-dino-base"
 # The hub download of SAM 2.1 stalled twice on this network; a local copy is used when present.
 _LOCAL_SAM = Path(__file__).resolve().parents[1] / "calibration-data" / "chem-demo" / "models" / "sam2.1-hiera-large"
 SEGMENTER_ID = str(_LOCAL_SAM) if (_LOCAL_SAM / "config.json").exists() else "facebook/sam2.1-hiera-large"
+# Both models are already cached; without a proxy the hub freshness check hangs for minutes on the
+# workstation (2026-11-30). Set HF_HUB_OFFLINE=0 to allow downloads.
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 # Prompt label -> object role on the platform. Grounding DINO matches lower-case phrases ending in '.'.
 VOCABULARY = {

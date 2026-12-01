@@ -6,6 +6,7 @@ Runs in the robot env (dobot-xtrainer). Nothing here moves the arm.
 from __future__ import annotations
 
 import json
+import os
 import queue
 import subprocess
 import threading
@@ -19,7 +20,7 @@ import numpy as np
 from chem_demo.wrist_geometry import fit_plane, backproject, transform
 
 ROOT = Path(__file__).resolve().parents[1]
-PERCEPTION_PYTHON = ROOT / ".venv-perception" / "Scripts" / "python.exe"
+PERCEPTION_PYTHON = ROOT / ".venv-perception" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 CALIBRATION_DIR = ROOT / "calibration-data" / "chem-demo" / "wrist-calibration"
 ROLES_PATH = Path(__file__).with_name("camera_roles.json")
 

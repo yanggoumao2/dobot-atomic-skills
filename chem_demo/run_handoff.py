@@ -43,6 +43,7 @@ from chem_demo.neck_pick_cycle import GRIPPER_CODE_TOLERANCE
 from chem_demo.stations import handoff_station, near_photo, photo_pose, save_handoff_station
 from task_skills.run_cartesian_jog import Jog, Limits
 from task_skills.chemistry.driver import LiveDriver
+from chem_demo.cameras import c920_input, ffmpeg_exe
 
 HANDOFF_DATA = DATA.parent / "handoff"
 RIGHT_SPEED_PERCENT = 16
@@ -851,13 +852,12 @@ RECORDER_OPEN_DELAY_MS = 1500
 def _start_recording(directory):
     import shutil
     import subprocess
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = ffmpeg_exe()
     if ffmpeg is None:
         raise RuntimeError("找不到 ffmpeg，无法录像")
     out = directory / "c920.mkv"
     start_ms = time.time() * 1000.0 + RECORDER_OPEN_DELAY_MS
-    process = subprocess.Popen([ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "dshow", "-rtbufsize", "200M",
-                                "-video_size", "1280x720", "-framerate", "30", "-i", "video=HD Pro Webcam C920",
+    process = subprocess.Popen([ffmpeg, "-hide_banner", "-loglevel", "error", *c920_input(1280, 720, 30),
                                 "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-y", str(out)],
                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     print(f"正面相机录像中：{out}", flush=True)
@@ -882,7 +882,7 @@ def _build_video(directory, video, start_ms):
         print(f"对比视频：{out}", flush=True)
         import shutil
         fast = directory / "demo_side_by_side_3x.mp4"
-        subprocess.run([shutil.which("ffmpeg") or "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(out),
+        subprocess.run([ffmpeg_exe() or "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(out),
                         "-filter:v", "setpts=PTS/3", "-an", "-c:v", "libx264", "-crf", "23", "-pix_fmt", "yuv420p",
                         "-r", "30", str(fast)], check=True, timeout=600)
         print(f"3 倍速：{fast}", flush=True)

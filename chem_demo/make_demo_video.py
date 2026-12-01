@@ -26,8 +26,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+from chem_demo.cameras import cjk_font, ffmpeg_exe
 
-FONT = "C:/Windows/Fonts/msyh.ttc"
+FONT = cjk_font()
 PANEL = (960, 540)
 
 
@@ -215,7 +216,7 @@ def build(run: Path, video: Path, start_ms: float, out: Path) -> Path:
     writer.release()
     import shutil
     import subprocess
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = ffmpeg_exe()
     if ffmpeg:
         subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(raw), "-c:v", "libx264",
                         "-pix_fmt", "yuv420p", "-crf", "23", str(out)], check=True)

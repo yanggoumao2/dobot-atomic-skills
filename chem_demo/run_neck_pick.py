@@ -42,6 +42,34 @@ def _save_image(path, image):
 
 
 _SPACE_SINCE = [None]
+STOP_FILE = ROOT / "calibration-data" / "chem-demo" / "STOP"   # Linux: `touch` it to stop a live run
+_TTY_STATE: list = []
+
+
+def _posix_stop() -> bool:
+    """Linux software stop: the STOP file exists, or (when run in a terminal) a space was typed.
+    The file is checked every call and is not removed here; delete it before the next run."""
+    if STOP_FILE.exists():
+        return True
+    try:
+        if not sys.stdin.isatty():
+            return False
+        import select
+        import termios
+        import tty
+        if not _TTY_STATE:
+            import atexit
+            fd = sys.stdin.fileno()
+            _TTY_STATE.append(termios.tcgetattr(fd))
+            tty.setcbreak(fd)
+            atexit.register(termios.tcsetattr, fd, termios.TCSADRAIN, _TTY_STATE[0])
+        pressed = False
+        while select.select([sys.stdin], [], [], 0)[0]:
+            if sys.stdin.read(1) == " ":
+                pressed = True
+        return pressed
+    except Exception:  # noqa: BLE001 - a broken terminal must not stop the arm loop
+        return False
 STOP_HOLD_S = 0.3
 
 
@@ -49,6 +77,8 @@ def _stop_key():
     """Space HELD for STOP_HOLD_S. GetAsyncKeyState is global: a pinyin IME uses quick space taps to
     pick characters, which stopped a live run on 2026-11-22 while the operator typed in another window.
     """
+    if sys.platform != "win32":
+        return _posix_stop()
     import ctypes
     if not ctypes.windll.user32.GetAsyncKeyState(0x20) & 0x8000:
         _SPACE_SINCE[0] = None
@@ -68,13 +98,13 @@ class NeckArm(LiveArm):
         self.driver._configure_speed(self.rig, percent, linear=True)
         self.speed = percent
 
-    def grip_to(self, position, speed):
+    def grip_to(self, position, speed, timeout_s=8.0):
         if type(position) is not int or not 0 <= position <= 255 or not 1 <= speed <= 10:
             raise ValueError("夹爪目标或速度超出范围")
         initial = self.gripper_position()
         if _stop_key():
             raise RuntimeError("操作员已停止")
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + float(timeout_s)
         readings = []
         started = time.monotonic()
         try:

@@ -140,7 +140,8 @@ def read_gripper_position(port_name: str, servo_id: int, servo_range: list[int])
 
     if len(servo_range) != 2 or int(servo_range[0]) == int(servo_range[1]):
         raise ValueError("profile gripper servo_pos must contain two distinct raw positions")
-    port = PortHandler(port_name)
+    from dobot_control.gripper.port_map import resolve_port
+    port = PortHandler(resolve_port(port_name))
     try:
         if not port.setBaudRate(1_000_000):
             raise RuntimeError(f"could not set gripper baud rate on {port_name}")
