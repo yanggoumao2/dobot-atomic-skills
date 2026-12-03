@@ -42,6 +42,32 @@ from chem_demo.pour_plan import (FAST_LAST_DEG, PourConfig, PourInfeasible, Pour
 POUR_DATA = Path(__file__).resolve().parents[1] / "calibration-data" / "chem-demo" / "pour"
 RIGHT_SPEED_PERCENT = 16
 PRE_FLOW = ("pretilt", "down", "flow")   # tilt phases before any liquid flows
+LOW_LIP_HEIGHTS_MM = (15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0, 60.0)
+
+
+def switch_progress(samples: Sequence[Mapping[str, Any]], switch_at: int, on_switch) -> Any:
+    """A wait() progress callback that calls ``on_switch`` once, when the arm is nearest the sample just
+    before ``switch_at`` (joint space, the pointer only moves forward): the speed changes in motion,
+    with the rest of the path already queued, instead of stopping at the change."""
+    joints = [list(s["joints"]) for s in samples]
+    state = {"k": 0, "done": False}
+
+    def dist(q, r):
+        return max(abs(math.remainder(float(a) - float(b), 360.0)) for a, b in zip(q, r))
+
+    def progress(reading: Mapping[str, Any]) -> None:
+        q = reading.get("joints")
+        if state["done"] or not q:
+            return
+        k = state["k"]
+        while k + 1 < len(joints) and dist(q, joints[k + 1]) <= dist(q, joints[k]):
+            k += 1
+        state["k"] = k
+        if k >= switch_at - 1:
+            state["done"] = True
+            on_switch()
+
+    return progress
 # The tilt from the pre-tilt (60 deg, nothing flows yet) to the full tilt runs faster than the rest
 # (Kunyu 12-02: a slow pour lets the liquid run down the outside of the bottle). Global SpeedFactor and
 # SpeedJ/AccJ for that phase only; 16 % x 50 % = 8 % before, 30 % x 80 % = 24 % (3x) now.
@@ -69,7 +95,10 @@ MEASURED_GRASP_OFFSET_MM = (16.4, 25.3, 19.5)    # bottle in the right jaws vs t
 # 12-03: at the pour pose the real lip sat ~55 mm higher than the model put it (front C920 frames of the
 # 22:47 and 23:21 runs, beaker height as the scale: ~95 mm above the rim instead of 40); Kunyu: no ruler,
 # pour by this estimate (PourConfig.tilt_raise_mm).
-MEASURED_TILT_RAISE_MM = 55.0
+MEASURED_TILT_RAISE_MM = 48.0
+# 23:49 run with 55: the lip ended ~33 mm above the rim where 40 was planned -> the real offset is ~48;
+# with two consistent measurements the clearance checks assume it may be up to ~10 mm smaller.
+TILT_RAISE_CHECK_FRACS = (0.8, 1.0)
 
 
 # ----------------------------------------------------------------------------- pure helpers (tested)
@@ -276,10 +305,17 @@ def _run(args, directory: Path, outcome: dict) -> bool:
 def pour_config(args) -> PourConfig:
     kw = dict(theta_max_deg=args.theta_max, grasp_along_tool_mm=args.grasp_shift_mm, grasp_up_mm=args.grasp_up_mm,
               grasp_along_pour_mm=args.grasp_pour_mm, lip_back_mm=args.lip_back_mm,
-              style=getattr(args, "pour_style", "beaker"), tilt_raise_mm=getattr(args, "tilt_raise_mm", 0.0))
+              style=getattr(args, "pour_style", "beaker"), tilt_raise_mm=getattr(args, "tilt_raise_mm", 0.0),
+              tilt_raise_check_fracs=TILT_RAISE_CHECK_FRACS)
+    if kw["style"] == "beaker":
+        # Kunyu 12-03 23:58: lower, the lip right at the beaker rim -> lowest lip first.
+        kw.update(lip_heights_mm=LOW_LIP_HEIGHTS_MM)
     if getattr(args, "fast_plan", False):
         # The combination that passed every real run so far first: ~40 IK queries instead of ~380.
-        kw.update(lip_heights_mm=(40.0, 35.0, 45.0, 50.0, 30.0, 60.0), pretilt_candidates_deg=(60.0, 50.0, 40.0))
+        if kw["style"] == "side":
+            kw.update(lip_heights_mm=(40.0, 35.0, 45.0, 50.0, 30.0, 60.0), pretilt_candidates_deg=(60.0, 50.0, 40.0))
+        else:
+            kw.update(high_pretilt_candidates_deg=(45.0,), pivot_above_candidates_mm=(60.0, 80.0))
     return PourConfig(**kw)
 
 
@@ -355,13 +391,14 @@ def execute_pour(right, sight, plan, beaker, *, until, dwell_s, jaw, jaw_change_
         raise RuntimeError("CP 设置未被控制器确认")
     forward = phases(plan, until)
 
-    def run_phase(name: str, steps: Sequence[Mapping[str, Any]]) -> None:
+    def run_phase(name: str, steps: Sequence[Mapping[str, Any]], progress=None) -> None:
         if _stop_key():
             raise RuntimeError(f"空格：在 {name} 之前停止")
         for s in steps:
             right.move_joint(s["xyz"], s["rpy"], s["joints"])
         last = steps[-1]
-        right.wait(last["xyz"], last["rpy"], last["joints"], _stop_key, timeout_s=30.0 + 3.0 * len(steps))
+        right.wait(last["xyz"], last["rpy"], last["joints"], _stop_key, progress=progress,
+                   timeout_s=30.0 + 3.0 * len(steps))
         pose = right.read()["pose"]
         err_p = max(abs(pose[i] - last["xyz"][i]) for i in range(3))
         err_r = _rotation_angle_deg(pose[3:], last["rpy"])
@@ -399,6 +436,12 @@ def execute_pour(right, sight, plan, beaker, *, until, dwell_s, jaw, jaw_change_
         groups += [("pretilt", [s for st in pretilt for s in st])] if pretilt else []
         groups += [("pour", slow)] if slow else []
         groups += [("pour_fast", quick)] if quick else []
+        if getattr(plan, "style", "side") == "beaker" and slow and quick:
+            # Kunyu 12-03 23:58 "smoother": high pretilt -> down -> 60 deg -> slow pour -> fast end as ONE
+            # queued motion; the speed goes up in motion when the arm passes the last slow sample.
+            whole = [s for st in pretilt for s in st] + slow + quick
+            groups = groups[:1 if before else 0] + [("pour_all", whole)]
+            switch_at = len(whole) - len(quick)
 
     def slow() -> None:
         for cmd, value in (("SpeedFactor", POUR_SLOW_FACTOR),):
@@ -419,6 +462,21 @@ def execute_pour(right, sight, plan, beaker, *, until, dwell_s, jaw, jaw_change_
               "pour": (f"绕瓶口慢倒到 {float(plan.theta_max_deg) - POUR_FAST_LAST_DEG:.0f}°（瓶口同时降到倒液点，"
                        f"杯口上方 {plan.lip_above_rim_mm:.0f} mm）") if beaker_style else "pour"}
     for name, steps in groups:
+        if name == "pour_all":
+            slow()
+            print(f"{labels['pretilt']} → {labels['pour']} → 最后 {POUR_FAST_LAST_DEG:.0f}° 运动中提速，一气呵成："
+                  f"慢速全局 {POUR_SLOW_FACTOR}%", flush=True)
+
+            def speed_up():
+                fast(True)
+                print(f"运动中提速（过 {float(plan.theta_max_deg) - POUR_FAST_LAST_DEG:.0f}°）：全局 {POUR_FAST_FACTOR}%，"
+                      f"关节 {POUR_FAST_JOINT}%", flush=True)
+
+            try:
+                run_phase(name, steps, progress=switch_progress(steps, switch_at, speed_up))
+            finally:
+                fast(False)
+            continue
         if name in ("pretilt", "pour"):
             slow()
             print(f"{labels[name]} 慢速：全局 {POUR_SLOW_FACTOR}%", flush=True)

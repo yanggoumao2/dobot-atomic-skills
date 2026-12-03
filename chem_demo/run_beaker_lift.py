@@ -739,11 +739,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             plan = search(start_joints)
             if plan is None and not near_photo("left", states["left"]["pose"]) and record.get("photo_joints"):
                 # 12-02 21:38: from above the bottle (moved after cleaning) every staging joint move hit the
-                # far partition. The photo pose is where the preflight plans from: go back there first.
-                log("从当前位置没有可行方案：先直线回拍照位，再从拍照位规划")
-                plan = search([float(v) for v in record["photo_joints"]])
-                if plan is not None:
-                    plan["back_to_photo_first"] = True
+                # far partition. The photo pose is where the preflight plans from. Kunyu 12-03 23:58: going all
+                # the way back there is a detour -> first try points part way along that same straight line
+                # (a prefix of the move already used), only then the photo pose itself.
+                photo_j = [float(v) for v in record["photo_joints"]]
+                for frac, via in via_candidates(arm, states["left"], photo_j, VIA_FRACTIONS):
+                    log(f"从当前位置没有可行方案：试先朝拍照位直线退 {frac:.0%} 到 {np.round(via['xyz'], 1).tolist()} 再规划")
+                    plan = search(via["joints"])
+                    if plan is not None:
+                        plan["via_first"] = {**via, "frac": frac}
+                        break
+                if plan is None:
+                    log("中间点都不行：先直线回拍照位，再从拍照位规划")
+                    plan = search(photo_j)
+                    if plan is not None:
+                        plan["back_to_photo_first"] = True
             if plan is None:
                 raise RuntimeError("没有可行的抓取+倾倒方案")
             record["plan"], record["rejected"] = plan, why
@@ -1007,7 +1017,11 @@ def execute_pour(arm, plan, scene, args, record, save, photo_joints, out: Path) 
         pending.clear()
 
     m.before_grip = quiet
-    if plan.get("back_to_photo_first"):
+    if plan.get("via_first"):
+        v = plan["via_first"]
+        m.straight(list(v["xyz"]), list(v["rpy"]), list(v["joints"]),
+                   f"从瓶子上方朝拍照位直线退 {v['frac']:.0%}（不回拍照位）")
+    elif plan.get("back_to_photo_first"):
         # the way the handoff reset always brings the left back from above the bottle
         xyz = [float(v) for v in m.arm.forward(photo_joints)["xyz"]]
         _, prpy = photo_pose("left")
@@ -1075,6 +1089,32 @@ def _pour_waypoints(m, W, names, last, args, record, photo_joints, shoot, go, fa
         return result + "，停住"
     unwind(m, W, last, holding, photo_joints)
     return result + "，已原路放回"
+
+
+VIA_FRACTIONS = (0.35, 0.6)
+
+
+def via_candidates(arm, state: dict, photo_joints, fractions=VIA_FRACTIONS):
+    """Points part way along the straight line from the current pose to the photo pose (the path the
+    fallback already drives), with the current orientation when it matches the photo pose's; each with
+    the controller IK seeded from the current joints. Yields (fraction, {xyz, rpy, joints})."""
+    from chem_demo.handoff_plan import _rot
+    from chem_demo.stations import photo_pose
+    _, prpy = photo_pose("left")
+    pose = [float(v) for v in state["pose"]]
+    R0, R1 = _rot(pose[3:]), _rot(list(prpy))
+    turn = math.degrees(math.acos(max(-1.0, min(1.0, (float(np.trace(R0.T @ R1)) - 1.0) / 2.0))))
+    if turn > 3.0:
+        return            # the line would also turn the tool: only the full move to the photo pose
+    end = np.asarray(arm.forward(photo_joints)["xyz"], float)
+    start = np.asarray(pose[:3], float)
+    for frac in fractions:
+        xyz = (start + (end - start) * frac).tolist()
+        try:
+            joints = arm.plan(xyz, pose[3:], state["joints"])
+        except Exception:  # noqa: BLE001 - no IK here: try the next point
+            continue
+        yield frac, {"xyz": [round(v, 2) for v in xyz], "rpy": pose[3:], "joints": [float(j) for j in joints]}
 
 
 def photo_target(run: dict | None):

@@ -33,7 +33,7 @@ class SegmentsTest(unittest.TestCase):
         groups = segments(forward, continuous=False)
         self.assertEqual([g[0] for g in groups], ["lift", "transit", "pretilt"])
 
-    def test_beaker_style_full_pour_groups_pre_flow_tilts_then_slow_and_fast_pour(self):
+    def test_beaker_style_full_pour_is_one_motion_and_speeds_up_in_motion_at_110(self):
         """execute_pour's grouping with a recording fake arm: nothing reaches a controller."""
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -51,20 +51,26 @@ class SegmentsTest(unittest.TestCase):
                                        "joints": [0] * 6}] + steps,
                                theta_max_deg=120.0, theta_pre_deg=45.0, flow_from_deg=60.0, pivot_above_mm=60.0,
                                lip_above_rim_mm=40.0, lip_xyz=[0, 0, 0], style="beaker")
-        moved, speeds = [], []
+        moved, speeds, at = [], [], [None]
 
         class Dash:
             def __getattr__(self, cmd):
-                return lambda value: speeds.append((cmd, value, len(moved))) or "0,{},SpeedFactor();"
+                return lambda value: speeds.append((cmd, value, len(moved), at[0])) or "0,{},SpeedFactor();"
 
         class Arm:
             rig = SimpleNamespace(dashboard=Dash())
+            reported = 0
 
             def move_joint(self, xyz, rpy, joints):
                 moved.append(joints[0])
 
-            def wait(self, *a, **k):
-                pass
+            def wait(self, xyz, rpy, joints, stop, progress=None, timeout_s=None):
+                # the arm passes every queued sample in order and reports its joints while moving
+                for j in moved[self.reported:]:
+                    at[0] = j
+                    if progress is not None:
+                        progress({"joints": [j] * 6, "pose": [0, 0, j, 0, 0, 0], "mode": 7})
+                self.reported = len(moved)
 
             def read(self):
                 return {"pose": [0, 0, moved[-1], 0, 0, 0]}
@@ -91,12 +97,12 @@ class SegmentsTest(unittest.TestCase):
         self.assertTrue(ok)
         forward = list(range(1, len(steps) + 1))
         self.assertEqual(moved[:len(forward)], forward)                   # every planned sample, in order
-        # groups end after lift+transit (4), pretilt+down+flow (10), pour slow to 110 (13), fast (15), back (0)
-        self.assertEqual(group_ends, [4, 10, 13, 15, 0])
-        slow_at = [n for cmd, v, n in speeds if cmd == "SpeedFactor" and v == run_pour.POUR_SLOW_FACTOR]
-        fast_at = [n for cmd, v, n in speeds if cmd == "SpeedFactor" and v == run_pour.POUR_FAST_FACTOR]
-        self.assertEqual(slow_at, [4, 10])        # slow from the high pretilt on, and for the pour up to 110
-        self.assertEqual(fast_at, [13])           # only the last 10 deg fast
+        # ONE stop after lift+transit (4), then pretilt..120 deg as one queued motion (15), then back (0)
+        self.assertEqual(group_ends, [4, 15, 0])
+        slow_at = [(n, a) for cmd, v, n, a in speeds if cmd == "SpeedFactor" and v == run_pour.POUR_SLOW_FACTOR]
+        fast_at = [(n, a) for cmd, v, n, a in speeds if cmd == "SpeedFactor" and v == run_pour.POUR_FAST_FACTOR]
+        self.assertEqual(slow_at, [(4, 4)])       # slow before the whole tilt is queued
+        self.assertEqual(fast_at, [(15, 13)])     # everything queued; sped up while passing 110 deg (sample 13)
 
     def test_way_back_retraces_every_sample_to_the_hold(self):
         forward = _forward()

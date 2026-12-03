@@ -54,3 +54,46 @@ class TaughtGraspHeightTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ViaCandidatesTest(unittest.TestCase):
+    """--resume fallback (Kunyu 12-03): points part way to the photo pose before the photo pose itself."""
+
+    def setUp(self):
+        from chem_demo.stations import photo_pose
+        self.photo_xyz, self.photo_rpy = photo_pose("left")
+
+    def arm(self, fail_at=()):
+        photo = self.photo_xyz
+
+        class Arm:
+            def forward(self, joints):
+                return {"xyz": list(photo), "rpy": [180.0, 0.0, -90.0]}
+
+            def plan(self, xyz, rpy, seed):
+                if any(abs(xyz[0] - f) < 1e-6 for f in fail_at):
+                    raise RuntimeError("no IK")
+                return [xyz[0], xyz[1], xyz[2], 0.0, 90.0, 0.0]
+        return Arm()
+
+    def test_points_lie_on_the_line_to_the_photo_pose_with_the_same_tool(self):
+        from chem_demo.run_beaker_lift import via_candidates
+        start = [258.6, -345.6, 485.0]
+        state = {"pose": start + list(self.photo_rpy), "joints": [111.0, 18.0, 50.3, 21.6, -90.0, -68.9]}
+        got = list(via_candidates(self.arm(), state, [0.0] * 6, (0.35, 0.6)))
+        self.assertEqual([f for f, _ in got], [0.35, 0.6])
+        for frac, via in got:
+            want = [s + (p - s) * frac for s, p in zip(start, self.photo_xyz)]
+            for a, b in zip(via["xyz"], want):
+                self.assertAlmostEqual(a, b, places=1)
+            self.assertEqual(via["rpy"], list(self.photo_rpy))
+
+    def test_a_turned_tool_gets_no_via_and_an_unreachable_point_is_skipped(self):
+        from chem_demo.run_beaker_lift import via_candidates
+        start = [258.6, -345.6, 485.0]
+        turned = {"pose": start + [180.0, 0.0, -45.0], "joints": [0.0] * 6}
+        self.assertEqual(list(via_candidates(self.arm(), turned, [0.0] * 6)), [])
+        x35 = start[0] + (self.photo_xyz[0] - start[0]) * 0.35
+        state = {"pose": start + list(self.photo_rpy), "joints": [0.0] * 6}
+        got = list(via_candidates(self.arm(fail_at=(x35,)), state, [0.0] * 6, (0.35, 0.6)))
+        self.assertEqual([f for f, _ in got], [0.6])
