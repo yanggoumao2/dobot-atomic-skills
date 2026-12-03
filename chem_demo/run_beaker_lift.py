@@ -1099,14 +1099,15 @@ def via_candidates(arm, state: dict, photo_joints, fractions=VIA_FRACTIONS):
     fallback already drives), with the current orientation when it matches the photo pose's; each with
     the controller IK seeded from the current joints. Yields (fraction, {xyz, rpy, joints})."""
     from chem_demo.handoff_plan import _rot
-    from chem_demo.stations import photo_pose
-    _, prpy = photo_pose("left")
+    # The photo pose's orientation from its joints: poses.json stores the left rpy as (180, 0, 90) while the
+    # arm reads (180, 0, -90) there (12-04 00:11: that 180 deg "turn" suppressed every via point).
+    photo = arm.forward(photo_joints)
     pose = [float(v) for v in state["pose"]]
-    R0, R1 = _rot(pose[3:]), _rot(list(prpy))
+    R0, R1 = _rot(pose[3:]), _rot([float(v) for v in photo["rpy"]])
     turn = math.degrees(math.acos(max(-1.0, min(1.0, (float(np.trace(R0.T @ R1)) - 1.0) / 2.0))))
     if turn > 3.0:
         return            # the line would also turn the tool: only the full move to the photo pose
-    end = np.asarray(arm.forward(photo_joints)["xyz"], float)
+    end = np.asarray(photo["xyz"], float)
     start = np.asarray(pose[:3], float)
     for frac in fractions:
         xyz = (start + (end - start) * frac).tolist()

@@ -60,8 +60,8 @@ class ViaCandidatesTest(unittest.TestCase):
     """--resume fallback (Kunyu 12-03): points part way to the photo pose before the photo pose itself."""
 
     def setUp(self):
-        from chem_demo.stations import photo_pose
-        self.photo_xyz, self.photo_rpy = photo_pose("left")
+        # the left photo pose as the arm reads it (poses.json stores rpy (180, 0, 90) for it)
+        self.photo_xyz, self.photo_rpy = [300.0, -160.0, 535.0], [180.0, 0.0, -90.0]
 
     def arm(self, fail_at=()):
         photo = self.photo_xyz
