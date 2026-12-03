@@ -93,10 +93,22 @@ class DobotGripper:
         assert error == 0, "ping failed..."
         return result
 
+    # A single serial exchange can time out (comm_result -6) when the D405 cameras on the same USB hub
+    # are streaming (12-02 16:30, 16:43, 17:23: left and right gripper, each time one failed packet
+    # stopped the demo). Reads and the idempotent torque-limit write are simply tried again.
+    COMM_RETRIES = 4
+    COMM_RETRY_S = 0.03
+
     def set_torque_limit(self, limit: int):
-        ft_comm_result, ft_error = self._packHandler.write2ByteTxRx(
-            self._servo_id, 48, limit
-        )
+        for attempt in range(self.COMM_RETRIES):
+            ft_comm_result, ft_error = self._packHandler.write2ByteTxRx(
+                self._servo_id, 48, limit
+            )
+            if ft_comm_result == COMM_SUCCESS and ft_error == 0:
+                return
+            if ft_error != 0:
+                break
+            time.sleep(self.COMM_RETRY_S)
         if ft_comm_result != COMM_SUCCESS or ft_error != 0:
             # print(ft_comm_result)
             # print(ft_error)
@@ -140,7 +152,11 @@ class DobotGripper:
     # dobot
     def get_current_position(self) -> int:
         """Returns the current position as returned by the physical hardware."""
-        position, result, error = self.servo.ReadPos(self._servo_id)
+        for attempt in range(self.COMM_RETRIES):
+            position, result, error = self.servo.ReadPos(self._servo_id)
+            if (result == COMM_SUCCESS and error == 0) or error != 0:
+                break
+            time.sleep(self.COMM_RETRY_S)
         if result != COMM_SUCCESS or error != 0:
             failure_types = []
             if result != COMM_SUCCESS:

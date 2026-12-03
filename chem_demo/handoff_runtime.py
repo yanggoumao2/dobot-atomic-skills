@@ -106,7 +106,7 @@ class CachedIK:
 def make_plan_fn(left: Any, right: Any, T_right_left: Sequence[Sequence[float]], *, wide: bool = False,
                  grasp_drop_mm: float | None = None, body_diameter_mm: float = 70.0,
                  station: Mapping[str, Any] | None = None, body_model: bool = True,
-                 pitch_deg: float | None = None,
+                 pitch_deg: float | None = None, left_x_extra_mm: float = 0.0,
                  log: Callable[[str], None] = print) -> Callable[[Mapping[str, Any], Mapping[str, Any]], dict]:
     """Return ``plan_fn(left_state, right_state)`` doing the search with live (read-only) IK queries.
 
@@ -119,6 +119,11 @@ def make_plan_fn(left: Any, right: Any, T_right_left: Sequence[Sequence[float]],
         config = dataclasses.replace(handoff_config(left_state["pose"], wide=wide), body_model=body_model)
         if pitch_deg is not None:
             config = dataclasses.replace(config, pitch_candidates_deg=(float(pitch_deg),))
+        if left_x_extra_mm:
+            # run_handoff --workspace-margin: the left TCP box is a bench estimate; IK, joint limits and the
+            # whole-arm capsule checks still apply (12-02 bottle at x 352 > 330)
+            lo, hi = config.left_x_range_mm
+            config = dataclasses.replace(config, left_x_range_mm=(lo, hi + float(left_x_extra_mm)))
         if station is not None:
             config = dataclasses.replace(config, left_points_mm=(tuple(float(v) for v in station["left_tcp"]),),
                                          approach_offsets_deg=(float(station["approach_offset_deg"]),))

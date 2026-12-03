@@ -217,9 +217,17 @@ class NeckPickCycle:
                  verify_held: Callable[[Any, Any], Mapping[str, Any]],
                  stop_pressed: Callable[[], bool] = lambda: False,
                  out: Callable[[str], None] = print,
-                 log_path: Path | None = None, lift_mm: int = VERIFY_LIFT_MM):
+                 log_path: Path | None = None, lift_mm: int = VERIFY_LIFT_MM,
+                 target_margin_mm: float = 0.0):
         if lift_mm not in (VERIFY_LIFT_MM, 30):
             raise NeckPickRefused("Select a 15 or 30 mm vertical lift")
+        # run_handoff --workspace-margin (12-02: a bottle at (354, -312) clears the beaker pour's forearm by
+        # 56 mm, the commissioned patch only by ~4 mm). The grasp itself is the commissioned one.
+        if not 0.0 <= float(target_margin_mm) <= 80.0:
+            raise NeckPickRefused("target margin must be 0-80 mm")
+        m = float(target_margin_mm)
+        self.target_x = (TARGET_X[0] - m, TARGET_X[1] + m)
+        self.target_y = (TARGET_Y[0] - m, TARGET_Y[1] + m)
         self.lift_mm = lift_mm
         self.arm = arm
         self.profile = profile
@@ -237,7 +245,7 @@ class NeckPickCycle:
             "schema_version": "neck-pick-cycle/1",
             "started_at": datetime.now().isoformat(timespec="seconds"),
             "arm": ARM,
-            "target_bounds_mm": {"x": list(TARGET_X), "y": list(TARGET_Y)},
+            "target_bounds_mm": {"x": list(self.target_x), "y": list(self.target_y)},
             "steps": [],
         }
 
@@ -276,7 +284,8 @@ class NeckPickCycle:
         if result.get("empty") is False or result.get("known_empty") is False:
             raise NeckPickRefused("localized bottle is not confirmed empty")
         xy = _vector(result.get("xy"), 2, "localized bottle xy")
-        if not TARGET_X[0] <= xy[0] <= TARGET_X[1] or not TARGET_Y[0] <= xy[1] <= TARGET_Y[1]:
+        (x0, x1), (y0, y1) = self.target_x, self.target_y
+        if not x0 <= xy[0] <= x1 or not y0 <= xy[1] <= y1:
             raise NeckPickRefused(f"localized bottle xy {xy} is outside the commissioned left platform patch")
         return xy
 
@@ -475,7 +484,8 @@ class NeckPickCycle:
             if any(abs(delta) > 1.0 for delta in deltas):
                 raise NeckPickRefused(f"arm moved since closed contact; signed XYZ deltas are {deltas}")
             for pose in (contact, current):
-                if not (TARGET_X[0] <= pose[0] <= TARGET_X[1] and TARGET_Y[0] <= pose[1] <= TARGET_Y[1]):
+                if not (self.target_x[0] <= pose[0] <= self.target_x[1]
+                        and self.target_y[0] <= pose[1] <= self.target_y[1]):
                     raise NeckPickRefused("closed-contact XY is outside the commissioned left platform patch")
             if abs(current[2] - self.config["tcp_z"]) > 1.0:
                 raise NeckPickRefused("current TCP Z differs from the commissioned grasp pose")

@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from contextlib import ExitStack
@@ -37,6 +38,7 @@ from chem_demo.handoff_runtime import (MAX_TOTAL_REFINE_MM, STANDOFF_MM, handoff
                                          make_refine_fn)
 from chem_demo.neck_lift import verify_neck_lift
 from chem_demo.neck_pick_cycle import NeckPickCycle, preflight
+from chem_demo.run_neck_pick import VERIFIED_NECK_X, VERIFIED_NECK_Y
 from chem_demo.run_neck_pick import (DATA, Cameras, NeckArm, _check_idle, _checked_target, _load_profile,
                                      _stop_key, make_read_wrist)
 from chem_demo.neck_pick_cycle import GRIPPER_CODE_TOLERANCE
@@ -65,7 +67,9 @@ class SharedArm(NeckArm):
         self.rig = driver._rig(arm, profile, with_motion=False)
 
     def close(self):
-        if self.session_open:
+        if self.session_open and os.environ.get("CHEM_FLOW_KEEP_ENABLED") == "1":
+            self.log(f"{self.arm}: 保持使能，交给整套流程的下一段")
+        elif self.session_open:
             try:
                 self.log(self.disable())
             except Exception as error:  # noqa: BLE001 - the other arm and the lease must still be released
@@ -99,6 +103,8 @@ def _idle_states(profile):
 
 
 def _verify_both_disabled(profile):
+    if os.environ.get("CHEM_FLOW_KEEP_ENABLED") == "1":
+        return          # run_full_flow keeps both enabled for the next stage
     for name, binding in profile["arms"].items():
         state = read_passive_robot_state(binding["ip"])
         if state["mode"] != 4 or state["enabled"]:
@@ -450,8 +456,10 @@ def _put_back(args, outcome, left, right, states, attempted):
             pose = [*left_back[-1], *pose[3:]]
     if held:
         x, y, z = pose[:3]
-        if not (220 <= x <= 305 and -425 <= y <= -350):
-            raise RuntimeError(f"左爪夹着瓶子但不在原放瓶区上方（{x:.0f}, {y:.0f}），请人工放回")
+        m = float(getattr(args, "workspace_margin", 0.0) or 0.0)
+        (x0, x1), (y0, y1) = VERIFIED_NECK_X, VERIFIED_NECK_Y
+        if not (x0 - m <= x <= x1 + m and y0 - m <= y <= y1 + m):
+            raise RuntimeError(f"左爪夹着瓶子但不在原放瓶区上方（{x:.0f}, {y:.0f}；放宽 {m:.0f} mm），请人工放回")
         if not float(neck["tcp_z"]) - 2 <= z <= HOVER_Z_LIMIT:
             raise RuntimeError(f"左臂高度 {z:.0f} mm 不在可直接放回的范围")
         if handback is None and not _gripper_confirms_hold(left_jaw, gripper):
@@ -510,10 +518,15 @@ def _put_back(args, outcome, left, right, states, attempted):
             raise RuntimeError(f"左爪未张开到位（读数 {opened['final']}），停止")
         up = [[here["pose"][0], here["pose"][1], HOVER_Z_RESET]]
         jog.run_route(up, jog.check_route(up))
-    target, _ = photo_pose("left")
-    jog.limits = Limits(jog.xyz, 700.0, float(neck["tcp_z"]) - 5, ceiling)
-    legs = [list(target)] if jog.xyz[2] >= HOVER_Z_RESET - 1 else [[*jog.xyz[:2], HOVER_Z_RESET], list(target)]
-    jog.run_route(legs, jog.check_route(legs))
+    if held and os.environ.get("CHEM_FLOW_LEFT_STAY") == "1":
+        # run_full_flow: the left goes straight on to the beaker from here (run_beaker_lift --resume,
+        # its joint move is collision-checked); no detour over the photo pose (Kunyu 12-02)
+        outcome["left_stays_above_bottle"] = jog.xyz
+    else:
+        target, _ = photo_pose("left")
+        jog.limits = Limits(jog.xyz, 700.0, float(neck["tcp_z"]) - 5, ceiling)
+        legs = [list(target)] if jog.xyz[2] >= HOVER_Z_RESET - 1 else [[*jog.xyz[:2], HOVER_Z_RESET], list(target)]
+        jog.run_route(legs, jog.check_route(legs))
     if right_retreat is not None:
         right_retreat.result()
     if right_path is None and not near_photo("right", states["right"]["pose"]):
@@ -544,13 +557,15 @@ def _execute(args, directory, outcome):
         right = SharedArm(profile, "right", RIGHT_SPEED_PERCENT, driver)
         T = _t_right_left(sight)
 
-        target = _checked_target(sight.localize("handoff-preflight", states["left"]["pose"]))
+        target = _checked_target(sight.localize("handoff-preflight", states["left"]["pose"]),
+                                 margin_mm=args.workspace_margin)
         predicted = _predicted_left_state(left, target, profile, args.lift_mm)
         right_state = {"pose": states["right"]["pose"], "joints": states["right"]["joints"], "mode": 5}
         station = None if args.search else handoff_station()
         if station is None and args.live:
             raise RuntimeError("还没有交接站：先运行 --preflight --search 找到并保存交接站")
         plan_fn = make_plan_fn(left, right, T, wide=args.wide_search, station=station,
+                               left_x_extra_mm=args.workspace_margin,
                                pitch_deg=args.grasp_pitch if args.search else None)
         try:
             plan = plan_fn(predicted, right_state)
@@ -626,7 +641,8 @@ def _execute(args, directory, outcome):
             read_wrist = make_read_wrist(left, sight, directory)
             pick = NeckPickCycle(left, profile, localize=sight.localize, check_wrist=sight.check_wrist,
                                  read_wrist=read_wrist, verify_held=verify_neck_lift, stop_pressed=_stop_key,
-                                 log_path=directory / "pick_cycle.json", lift_mm=args.lift_mm)
+                                 log_path=directory / "pick_cycle.json", lift_mm=args.lift_mm,
+                                 target_margin_mm=args.workspace_margin)
             picked = pick.run()["result"]
             outcome.update(pick_status=picked.get("status"), pick_held=picked.get("held"))
             gripper = profile["neck_grasp"]["gripper"]
@@ -791,6 +807,9 @@ def main(argv=None):
                         help="确认左臂抬瓶/横移路径和右臂接近路径上没有天平、烧杯、试管架等器材（--live 必须）")
     parser.add_argument("--until-hang", action="store_true",
                         help="与 --live 一起用：抓瓶、左臂到交接站、顶视实测瓶子悬挂后停止，右臂不动（只拍照验证）")
+    parser.add_argument("--workspace-margin", type=float, default=0.0, metavar="MM",
+                        help="允许瓶口超出已验证抓瓶区（左基座 x 220–305、y -425–-350）的毫米数，最多 80；"
+                             "超出部分的可达性由控制器逆解和交接规划检查")
     parser.add_argument("--lift-mm", type=int, choices=(15, 30), default=30)
     parser.add_argument("--grasp-pitch", type=float, choices=(0.0, 20.0, 35.0), default=None,
                         help="与 --search 一起用：右爪下倾角（0=水平夹）。不给则在 35/20 中自动选")
@@ -857,7 +876,11 @@ def _start_recording(directory):
         raise RuntimeError("找不到 ffmpeg，无法录像")
     out = directory / "c920.mkv"
     start_ms = time.time() * 1000.0 + RECORDER_OPEN_DELAY_MS
-    process = subprocess.Popen([ffmpeg, "-hide_banner", "-loglevel", "error", *c920_input(1280, 720, 30),
+    # -progress: ffmpeg reports frames encoded so far; the file itself grows in 4 MB blocks, so its size
+    # stays 0 for the first ~10 s of a good recording (12-02 20:42 both attempts wrongly given up)
+    progress = directory / "c920.progress"
+    process = subprocess.Popen([ffmpeg, "-hide_banner", "-loglevel", "error", "-progress", str(progress),
+                                *c920_input(1280, 720, 30),
                                 "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-y", str(out)],
                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     print(f"正面相机录像中：{out}", flush=True)

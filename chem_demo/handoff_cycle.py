@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import math
+import statistics
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -29,6 +30,15 @@ from task_skills.run_cartesian_jog import Jog, JogStopped, Limits, _rotation_ang
 
 ALIGN_TOL_MM = 3.0
 MAX_SERVO_ITERATIONS = 6
+# A look whose range jumps this far from the first look is a bad depth read through the glass and water
+# (12-02 17:07, bottle full: ranges 152, 149, then 191/140/193/140 and the vertical error flipped
+# +-14 mm, so the arm chased it up and down until the iterations ran out). Look again, do not move.
+ALIGN_RANGE_AGREE_MM = 6.0   # good consecutive alignment looks agree within ~1-4 mm; bad ones 8-55 mm off (12-02 logs)
+# No fixed reference: 12-02 19:11 the FIRST look was the bad one (204.6, then 147.4 x4), and the planned
+# standoff (180) is not the same quantity as the measured range (~150 when right, 19:14). A range is
+# accepted once two consecutive looks agree; later looks must agree with that accepted range.
+MAX_RELOOKS = 3
+MAX_BAD_ALIGN_FRAMES = 3      # consecutive invalid right-wrist frames before the handoff is refused
 MAX_CORRECTION_MM = 12.0
 APPROACH_STEP_MM = 12.0
 # Smooth approach (Kunyu 2026-11-23: "一段一段动的，改成平滑移动"): from the aligned standoff one
@@ -54,6 +64,13 @@ RANGE_JUMP_MM = 25.0
 RANGE_JUMP_MIN_MM = 8.0
 RANGE_JUMP_SHARE = 0.3
 DEAD_RECKON_BELOW_MM = 40.0
+# 12-02 20:44: at close range the wrist said 46 / 14 mm to go (twice each, from the bottle WIDTH) where
+# dead reckoning said 35 / 0; the readings were overridden, the pads closed 12 mm short of the axis
+# (seven good handoffs that day all closed at the same spot, this one 12 mm before it) and the bottle
+# slipped out when the left let go. The 17:13 glass problem was a DEPTH reading; width readings that
+# agree across the retakes are trusted for the last step (at most TRUST_EXTRA_MAX_MM beyond the plan).
+TRUST_SPREAD_MM = 5.0
+TRUST_EXTRA_MAX_MM = 20.0
 # During the final approach the wrist reading is noisy (~+-5 mm per frame at 10-15 cm, 2026-11-23
 # 16:48). Correcting the full reading every 12 mm step made it oscillate (-5, +5, -6.5 mm) until the
 # old 6 mm drift limit fired. Now: half-gain correction with a deadband, and the drift limits are what
@@ -256,13 +273,38 @@ class HandoffCycle:
         # 3. Closed-loop alignment from the right wrist camera, then advance in short steps.
         current = dict(waypoints[standoff_index])
         standoff_mm = (plan.get("candidate") or {}).get("standoff_mm")
+        confirmed_range = None
+        relooks = 0
         for iteration in range(MAX_SERVO_ITERATIONS):
             self._checkpoint()
-            observation = dict(self.observe_fn(self.right.read()))
-            self.log.setdefault("observations", []).append(_jsonable(observation))
-            if observation.get("ok") is not True:
-                raise HandoffRefused(f"right wrist alignment unavailable: {observation.get('reason', 'not ok')}")
-            vertical, lateral, rng = _vector(observation["error_tool_mm"], 3, "alignment error")
+            previous = None
+            bad_frames = 0
+            while True:
+                observation = dict(self.observe_fn(self.right.read()))
+                self.log.setdefault("observations", []).append(_jsonable(observation))
+                if observation.get("ok") is not True:
+                    # 12-02 20:37: one frame with a background cup taken for the rim stopped the whole
+                    # handoff right after a good frame. Look again; refuse only on a run of bad frames.
+                    bad_frames += 1
+                    self._step("align_bad_frame", reason=observation.get("reason"), bad_frames=bad_frames)
+                    if bad_frames >= MAX_BAD_ALIGN_FRAMES:
+                        raise HandoffRefused(f"right wrist alignment unavailable ({bad_frames} frames in a row): "
+                                             f"{observation.get('reason', 'not ok')}")
+                    continue
+                bad_frames = 0
+                vertical, lateral, rng = _vector(observation["error_tool_mm"], 3, "alignment error")
+                if confirmed_range is not None and abs(rng - confirmed_range) <= ALIGN_RANGE_AGREE_MM:
+                    confirmed_range = rng          # follow the small drift while aligning (151.6 -> 147.1)
+                    break
+                if previous is not None and abs(rng - previous) <= ALIGN_RANGE_AGREE_MM:
+                    confirmed_range = rng
+                    break
+                previous = rng
+                relooks += 1
+                self._step("align_relook", range_mm=rng, confirmed_range_mm=confirmed_range, relooks=relooks)
+                if relooks > MAX_RELOOKS + 1:
+                    raise HandoffRefused(f"right wrist range keeps jumping ({rng:.0f} mm, confirmed "
+                                         f"{confirmed_range}); nothing closed")
             if iteration == 0 and standoff_mm is not None and abs(rng - standoff_mm) > RANGE_SANITY_MM:
                 raise HandoffRefused(
                     f"measured pad-to-bottle range {rng:.0f} mm differs from the planned standoff {standoff_mm:.0f} mm "
@@ -285,6 +327,7 @@ class HandoffCycle:
         safe_to_close = False
         expected_rng = rng
         for advance in range(MAX_APPROACH_STEPS):
+            looks: list[tuple[float, Any]] = []         # (range, range_source) of every valid look here
             for attempt in range(OBSERVATION_RETRIES + 1):
                 self._checkpoint()
                 observation = dict(self.observe_fn(self.right.read()))
@@ -293,6 +336,7 @@ class HandoffCycle:
                     suspect = f"not ok: {observation.get('reason', 'not ok')}"
                 else:
                     vertical, lateral, rng = _vector(observation["error_tool_mm"], 3, "alignment error")
+                    looks.append((rng, observation.get("range_source")))
                     if abs(lateral) > APPROACH_LATERAL_LIMIT_MM or abs(vertical) > APPROACH_VERTICAL_LIMIT_MM:
                         suspect = f"off axis ({vertical:.0f}, {lateral:.0f}) mm"
                     elif abs(rng - expected_rng) > max(RANGE_JUMP_MIN_MM,
@@ -304,6 +348,20 @@ class HandoffCycle:
                     {"advance": advance, "attempt": attempt + 1, "why": suspect})
                 self.out(f"右腕这一帧可疑（{suspect}），原地重拍")
             dead_reckoned = False
+            ranges = [r for r, _src in looks[-(OBSERVATION_RETRIES + 1):]]
+            consistent_width = (suspect is not None and suspect.startswith("range") and len(ranges) >= 2
+                                and all(src == "width" for _r, src in looks[-len(ranges):])
+                                and max(ranges) - min(ranges) <= TRUST_SPREAD_MM)
+            if consistent_width:
+                extra = float(statistics.median(ranges)) - expected_rng
+                if extra > TRUST_EXTRA_MAX_MM or extra < -RANGE_JUMP_MIN_MM:
+                    raise HandoffRefused(
+                        f"wrist range {statistics.median(ranges):.0f} mm (consistent over {len(ranges)} looks) is "
+                        f"{extra:+.0f} mm from the commanded {expected_rng:.0f} mm; nothing closed")
+                self.log.setdefault("trusted_vision", []).append(
+                    {"advance": advance, "ranges_mm": ranges, "expected_mm": expected_rng})
+                self.out(f"近距离测距 {[round(r) for r in ranges]} mm 多次一致（按瓶宽），比推算多 {extra:.0f} mm：按视觉补走")
+                suspect = None
             if (suspect is not None and suspect.startswith("range") and advance > 0
                     and expected_rng <= DEAD_RECKON_BELOW_MM):
                 self.log.setdefault("dead_reckoning", []).append(

@@ -46,6 +46,7 @@ import argparse
 import csv
 import json
 import math
+import os
 import sys
 import time
 from datetime import datetime
@@ -455,9 +456,13 @@ class LiveArm:
         self.driver.stop([self.arm])
 
     def close(self) -> None:
-        """Disable on every exit once enabled, then release the lease."""
+        """Disable on every exit once enabled, then release the lease. Inside chem_demo.run_full_flow
+        (CHEM_FLOW_KEEP_ENABLED=1) the arm stays enabled for the next stage; the flow disables both
+        arms itself at its end or on any failure."""
         try:
-            if self.session_open:
+            if self.session_open and os.environ.get("CHEM_FLOW_KEEP_ENABLED") == "1":
+                self.log(f"{self.arm}: 保持使能，交给整套流程的下一段")
+            elif self.session_open:
                 try:
                     self.log(self.disable())
                 except Exception as error:  # noqa: BLE001 - the lease must still be released

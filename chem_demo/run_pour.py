@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from contextlib import ExitStack
@@ -34,6 +35,21 @@ from chem_demo.pour_plan import PourConfig, PourInfeasible, PourPlan, Vessel, pl
 
 POUR_DATA = Path(__file__).resolve().parents[1] / "calibration-data" / "chem-demo" / "pour"
 RIGHT_SPEED_PERCENT = 16
+# The tilt from the pre-tilt (60 deg, nothing flows yet) to the full tilt runs faster than the rest
+# (Kunyu 12-02: a slow pour lets the liquid run down the outside of the bottle). Global SpeedFactor and
+# SpeedJ/AccJ for that phase only; 16 % x 50 % = 8 % before, 30 % x 80 % = 24 % (3x) now.
+POUR_FAST_FACTOR = 30
+POUR_FAST_JOINT = 80
+# 12-02 18:45 all of 60->120 fast: while the bottle is still full the first part came out in a gush.
+# Kunyu: slower at the start, faster at the end (so the last bit does not dribble).
+# 12-02 20:1x (Kunyu): with little water in the bottle nothing flowed during the slow part; it only came
+# out once the 90->120 fast part started and gushed past the beaker. Slow almost all the way; only the
+# last POUR_FAST_LAST_DEG before the full tilt (about the last second) runs fast.
+POUR_FAST_LAST_DEG = 10.0
+# 12-02 19:32: even at the normal speed the full bottle gushed out at the start of the pour and shot past
+# the beaker (Kunyu). The pre-tilt and the tilt up to the last POUR_FAST_LAST_DEG run at half that speed.
+POUR_SLOW_FACTOR = 8
+BEAKER_RADIUS_OK = (18.0, 40.0)   # plausible target beaker radius from the top camera (real ~27.5)
 CP_RATIO = 80                  # blend between queued joint samples (50 left a visible halt at each sample)
 DEFAULT_DWELL_S = 4.0
 ARRIVAL_POSITION_TOL_MM = 1.5
@@ -260,7 +276,23 @@ def locate_scene(client, top_path: Path, directory: Path, target: str, outcome: 
         raise RuntimeError(f"顶视定位失败：{reply.get('error')}")
     report = json.loads((directory / "locate" / "locate.json").read_text(encoding="utf-8"))
     rack = report.get("rack") or {}
-    beaker, obstacles = scene_from_locate(reply["vessels"], target, rack_xy=rack.get("approx_xy"))
+    vessels = reply["vessels"]
+    r = float((vessels.get(target) or {}).get("radius", 0.0))
+    if not BEAKER_RADIUS_OK[0] <= r <= BEAKER_RADIUS_OK[1]:
+        # 12-02 19:10-19:21: the target mask took in the whole balance (d 187 mm) three times running while
+        # the run_full_flow scene from the same moment read 29.8-30.5. Use that one when it is plausible.
+        alt = os.environ.get("CHEM_FLOW_SCENE_LOCATE")
+        alt_v = None
+        if alt and Path(alt).exists():
+            alt_v = {v["name"]: v for v in json.loads(Path(alt).read_text(encoding="utf-8")).get("vessels", [])}
+        ar = float(((alt_v or {}).get(target) or {}).get("radius", 0.0))
+        if alt_v is None or not BEAKER_RADIUS_OK[0] <= ar <= BEAKER_RADIUS_OK[1]:
+            raise RuntimeError(f"顶视把目标烧杯拟合成半径 {r:.0f} mm（应 {BEAKER_RADIUS_OK[0]:.0f}–"
+                               f"{BEAKER_RADIUS_OK[1]:.0f}），没有可用的备用定位；请把烧杯摆回托盘中间")
+        print(f"顶视目标烧杯半径 {r:.0f} mm 不合理，改用整套流程开头的定位（半径 {ar:.1f} mm）：{alt}", flush=True)
+        outcome["scene_fallback"] = {"bad_radius": r, "from": alt}
+        vessels = alt_v
+    beaker, obstacles = scene_from_locate(vessels, target, rack_xy=rack.get("approx_xy"))
     outcome["scene"] = {"beaker": beaker.to_dict(), "obstacles": [o.to_dict() for o in obstacles],
                         "notes": reply.get("notes")}
     print("目标烧杯（控制器坐标）：", json.dumps(beaker.to_dict(), ensure_ascii=False), flush=True)
@@ -328,8 +360,46 @@ def execute_pour(right, sight, plan, beaker, *, until, dwell_s, jaw, jaw_change_
             raise RuntimeError(f"{name} 后右爪读数 {jaw}→{now}，可能滑瓶，停止")
         print(f"{name} 完成，右爪 {now}", flush=True)
 
-    for name, steps in segments(forward, continuous=until is None):
-        run_phase(name, steps)
+    groups = segments(forward, continuous=until is None)
+    if until is None and len(forward) > 1 and forward[-1][0] == "pour":
+        # pour on its own, in two parts: slow up to POUR_FAST_LAST_DEG before the full tilt, then only
+        # that last bit fast (the last drops run out cleanly instead of dribbling)
+        pour_steps = forward[-1][1]
+        fast_from = float(plan.theta_max_deg) - POUR_FAST_LAST_DEG
+        slow = [s for s in pour_steps if float(s.get("theta_deg", 0.0)) <= fast_from + 1e-6]
+        quick = [s for s in pour_steps if float(s.get("theta_deg", 0.0)) > fast_from + 1e-6]
+        before = [(n, st) for n, st in forward[:-1] if n != "pretilt"]
+        pretilt = [st for n, st in forward[:-1] if n == "pretilt"]
+        groups = [("+".join(n for n, _ in before), [s for _, st in before for s in st])] if before else []
+        groups += [("pretilt", [s for st in pretilt for s in st])] if pretilt else []
+        groups += [("pour", slow)] if slow else []
+        groups += [("pour_fast", quick)] if quick else []
+
+    def slow() -> None:
+        for cmd, value in (("SpeedFactor", POUR_SLOW_FACTOR),):
+            if _reply_status(getattr(right.rig.dashboard, cmd)(value)) != 0:
+                raise RuntimeError(f"{cmd} 未被控制器确认")
+
+    def fast(on: bool) -> None:
+        if not on:
+            _joint_speed(right)
+            return
+        for cmd, value in (("SpeedFactor", POUR_FAST_FACTOR), ("SpeedJ", POUR_FAST_JOINT), ("AccJ", POUR_FAST_JOINT)):
+            if _reply_status(getattr(right.rig.dashboard, cmd)(value)) != 0:
+                raise RuntimeError(f"{cmd} 未被控制器确认")
+
+    for name, steps in groups:
+        if name in ("pretilt", "pour"):
+            slow()
+            print(f"{name} 慢速：全局 {POUR_SLOW_FACTOR}%", flush=True)
+        if name == "pour_fast":
+            fast(True)
+            print(f"倾倒最后 {POUR_FAST_LAST_DEG:.0f}°（>{float(plan.theta_max_deg) - POUR_FAST_LAST_DEG:.0f}°）提速：全局 {POUR_FAST_FACTOR}%，关节 {POUR_FAST_JOINT}%", flush=True)
+        try:
+            run_phase(name, steps)
+        finally:
+            if name in ("pretilt", "pour", "pour_fast"):
+                fast(False)            # back to the normal speeds
         if name == "transit":
             cv2.imwrite(str(directory / "top_side.png"), sight.top_frame())
             front("side")

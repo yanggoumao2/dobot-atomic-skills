@@ -366,12 +366,28 @@ def _load_profile():
     return profile
 
 
-def _checked_target(report):
+# Where the neck grasp was commissioned and handoffs were run (11-23). Not a reachability limit: outside it
+# the grasp is simply unproven, so leaving it needs an explicit margin and the controller IK / planner
+# checks that follow still decide (12-02: bottle at (351.6, -417.0), Kunyu: the arm can reach it).
+VERIFIED_NECK_X = (220.0, 305.0)
+VERIFIED_NECK_Y = (-425.0, -350.0)
+MAX_WORKSPACE_MARGIN_MM = 80.0
+
+
+def _checked_target(report, margin_mm: float = 0.0):
     if not report.get("ok"):
         raise ValueError(f"顶视定位失败：{report.get('reason')}")
+    if not 0.0 <= margin_mm <= MAX_WORKSPACE_MARGIN_MM:
+        raise ValueError(f"工作区放宽量须在 0–{MAX_WORKSPACE_MARGIN_MM:.0f} mm")
     x, y = report["xy"]
-    if not (220 <= x <= 305 and -425 <= y <= -350):
-        raise ValueError("瓶口位于已验证白台面工作区以外")
+    (x0, x1), (y0, y1) = VERIFIED_NECK_X, VERIFIED_NECK_Y
+    inside = x0 <= x <= x1 and y0 <= y <= y1
+    if not (x0 - margin_mm <= x <= x1 + margin_mm and y0 - margin_mm <= y <= y1 + margin_mm):
+        raise ValueError(f"瓶口 ({x:.1f}, {y:.1f}) 位于已验证白台面工作区以外"
+                         f"（左基座 x {x0:.0f}–{x1:.0f}、y {y0:.0f}–{y1:.0f}，放宽 {margin_mm:.0f} mm）")
+    if not inside:
+        print(f"注意：瓶口 ({x:.1f}, {y:.1f}) 在已验证区外，按 --workspace-margin {margin_mm:.0f} 放行，"
+              f"可达性和路径由后续控制器逆解与规划检查")
     return x, y
 
 

@@ -238,10 +238,14 @@ def locate_top_rim(
             candidates.append(RimEllipse(rim.center_px, rim.axes_px, rim.angle_deg, score))
 
     # Multiple thresholds see the same ring. Collapse near-identical fits before the ambiguity gate.
+    # The neck's outer and inner edges are both dark annuli of the same bottle: 12-02 15:17 they were
+    # 41x35 and 29x21 px, centres 8 px apart (scores 0.85 / 0.78) and the bottle was refused as
+    # "multiple". A centre closer than half the kept ring's minor axis is the same neck.
     candidates.sort(key=lambda item: item.score, reverse=True)
     unique: list[RimEllipse] = []
     for candidate in candidates:
-        if all(math.dist(candidate.center_px, kept.center_px) > 5.0 for kept in unique):
+        if all(math.dist(candidate.center_px, kept.center_px) > max(5.0, 0.5 * min(kept.axes_px))
+               for kept in unique):
             unique.append(candidate)
     elapsed = time.perf_counter() - started
     if not unique:

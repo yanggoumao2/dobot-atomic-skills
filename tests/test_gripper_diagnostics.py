@@ -12,6 +12,8 @@ class FakeServo:
 
     def ReadPos(self, servo_id):
         self.servo_ids.append(servo_id)
+        if isinstance(self.response, list):
+            return self.response.pop(0) if len(self.response) > 1 else self.response[0]
         return self.response
 
 
@@ -39,7 +41,14 @@ class GripperDiagnosticsTests(unittest.TestCase):
         self.assertIn("comm_result=-3001", message)
         self.assertIn("servo_error=0", message)
         self.assertNotIn("servo/device error", message)
-        self.assertEqual(gripper.servo.servo_ids, [22])
+        self.assertEqual(gripper.servo.servo_ids, [22] * DobotGripper.COMM_RETRIES)   # retried, then reported
+
+    def test_one_timed_out_read_is_retried(self):
+        # 12-02 17:23: a single comm_result -6 stopped the titration while the wrist camera streamed
+        gripper = make_gripper([(2500, -6, 0), (3000, COMM_SUCCESS, 0)])
+        DobotGripper.COMM_RETRY_S = 0.0
+        self.assertEqual(gripper.get_current_position(), int((3000 - 2000) / 2000 * 255))
+        self.assertEqual(len(gripper.servo.servo_ids), 2)
 
     def test_servo_error_is_reported_even_when_communication_succeeds(self):
         gripper = make_gripper((2500, COMM_SUCCESS, 4))

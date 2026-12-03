@@ -144,6 +144,79 @@ class HandoffCycleTest(unittest.TestCase):
         self.assertEqual(grips(events), [])
         self.assertGreaterEqual(left.stops + right.stops, 2)
 
+    def test_one_invalid_alignment_frame_is_looked_at_again_not_a_refusal(self):
+        # 12-02 20:37: a background cup taken for the rim made one frame invalid right after a good one
+        calls = {"n": 0}
+
+        def flaky(state):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                return {"ok": False, "reason": "segmenter mask does not cover the blue rim"}
+            pose = np.array(state["pose"][:3])
+            err = _rot(state["pose"][3:]).T @ (BOTTLE - pose)
+            return {"ok": True, "safe_to_close": True, "error_tool_mm": [float(v) for v in err]}
+
+        cycle, left, right, events = build(observe=flaky)
+        log = cycle.run()
+        self.assertTrue(log["result"]["success"])
+        self.assertIn("align_bad_frame", [s["step"] for s in log["steps"]])
+
+    def test_one_bad_range_read_is_looked_again_not_chased(self):
+        # 12-02 17:07: the third look read 191 mm instead of ~149 and the arm chased +-14 mm
+        calls = {"n": 0}
+
+        def observe(state):
+            pose = np.array(state["pose"][:3])
+            err = [float(v) for v in _rot(state["pose"][3:]).T @ (BOTTLE - pose)]
+            calls["n"] += 1
+            if calls["n"] == 1:      # first look: not aligned yet, so the servo loop runs
+                err[0] += 6.0
+            if calls["n"] == 2:      # the glitch: range +42 mm, vertical flipped
+                return {"ok": True, "safe_to_close": True, "error_tool_mm": [err[0] + 13.0, err[1], err[2] + 42.0]}
+            return {"ok": True, "safe_to_close": True, "error_tool_mm": err}
+
+        cycle, left, right, events = build(observe=observe)
+        cycle.run()
+        steps = [s["step"] for s in cycle.log["steps"]]
+        self.assertIn("align_relook", steps)
+        self.assertIn("aligned", steps)
+
+    def test_bad_first_look_is_looked_again(self):
+        # 12-02 19:11: the FIRST look read 204.6 mm (planned ~150) and the next ones 147.4
+        calls = {"n": 0}
+
+        def observe(state):
+            pose = np.array(state["pose"][:3])
+            err = [float(v) for v in _rot(state["pose"][3:]).T @ (BOTTLE - pose)]
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"ok": True, "safe_to_close": True, "error_tool_mm": [err[0] + 33.0, err[1], err[2] + 55.0]}
+            return {"ok": True, "safe_to_close": True, "error_tool_mm": err}
+
+        cycle, left, right, events = build(observe=observe)
+        cycle.run()
+        steps = [s["step"] for s in cycle.log["steps"]]
+        self.assertEqual(steps.count("align_relook"), 2)   # the bad one, then one confirming look
+        self.assertNotIn("align_1", steps)          # did not move on the bad look
+        self.assertIn("aligned", steps)
+
+    def test_range_that_keeps_jumping_is_refused(self):
+        calls = {"n": 0}
+
+        def observe(state):
+            pose = np.array(state["pose"][:3])
+            err = [float(v) for v in _rot(state["pose"][3:]).T @ (BOTTLE - pose)]
+            calls["n"] += 1
+            if calls["n"] % 2 == 0:     # every other look 45 mm off: no two consecutive looks agree
+                err[2] += 45.0
+                err[0] += 5.0
+            return {"ok": True, "safe_to_close": True, "error_tool_mm": err}
+
+        cycle, left, right, events = build(observe=observe)
+        with self.assertRaisesRegex(HandoffRefused, "range keeps jumping"):
+            cycle.run()
+        self.assertNotIn("right_closed", [s["step"] for s in cycle.log["steps"]])   # nothing closed
+
     def test_stop_key_halts_and_leaves_grippers_alone(self):
         cycle, left, right, events = build(stop=lambda: True)
         with self.assertRaises(JogStopped):
@@ -152,7 +225,8 @@ class HandoffCycleTest(unittest.TestCase):
 
     def test_measured_range_far_from_the_plan_is_refused_before_moving_closer(self):
         cycle, left, right, events = build(standoff_error=90.0)  # real distance 290 vs planned 200
-        with self.assertRaisesRegex(HandoffRefused, "sanity limit"):
+        # refused either way: every look is 90 mm off the plan, so the re-looks run out first
+        with self.assertRaisesRegex(HandoffRefused, "sanity limit|keeps jumping"):
             cycle.run()
         self.assertEqual(grips(events), [])
 
@@ -297,7 +371,8 @@ class HandoffCycleTest(unittest.TestCase):
             err = _rot(state["pose"][3:]).T @ (BOTTLE - np.array(state["pose"][:3]))
             true_rng = float(err[2])
             reported = true_rng + 16.0 if 0.5 < true_rng < 40.0 else true_rng  # the look at FINAL_LOOK_MM
-            return {"ok": True, "safe_to_close": True, "error_tool_mm": [float(err[0]), float(err[1]), reported]}
+            return {"ok": True, "safe_to_close": True, "error_tool_mm": [float(err[0]), float(err[1]), reported],
+                    "range_source": "depth"}
 
         cycle, left, right, events = build(observe=glassy)
         log = cycle.run()
@@ -306,13 +381,46 @@ class HandoffCycleTest(unittest.TestCase):
         final = np.array(right.pose[:3])
         self.assertLess(abs(float(_rot(right.pose[3:]).T[2] @ (BOTTLE - final))), 16.0)
 
+    def test_consistent_width_range_at_close_range_is_followed_to_the_axis(self):
+        # 12-02 20:44: the far look read the bottle 12 mm nearer than it was; at close range the width
+        # said 46 / 14 mm to go (twice each), dead reckoning said 35 / 0 and won: the pads closed 12 mm
+        # short and the bottle slipped out when the left opened. Consistent width readings must win.
+        def far_short(state):
+            err = _rot(state["pose"][3:]).T @ (BOTTLE - np.array(state["pose"][:3]))
+            true_rng = float(err[2])
+            reported = true_rng - 12.0 if true_rng > 60.0 else true_rng
+            return {"ok": True, "safe_to_close": True, "error_tool_mm": [float(err[0]), float(err[1]), reported],
+                    "range_source": "width"}
+
+        cycle, left, right, events = build(observe=far_short)
+        log = cycle.run()
+        self.assertTrue(log["result"]["success"])
+        self.assertTrue(log.get("trusted_vision"))
+        self.assertFalse(log.get("dead_reckoning"))
+        final = np.array(right.pose[:3])
+        np.testing.assert_allclose(final, BOTTLE - [0, 0, 15.0], atol=3.5)    # closed on the axis, then down 15
+
+    def test_consistent_width_range_far_beyond_the_plan_is_refused(self):
+        def far_off(state):
+            err = _rot(state["pose"][3:]).T @ (BOTTLE - np.array(state["pose"][:3]))
+            true_rng = float(err[2])
+            reported = true_rng - 30.0 if true_rng > 60.0 else true_rng
+            return {"ok": True, "safe_to_close": True, "error_tool_mm": [float(err[0]), float(err[1]), reported],
+                    "range_source": "width"}
+
+        cycle, left, right, events = build(observe=far_off)
+        with self.assertRaisesRegex(HandoffRefused, "nothing closed"):
+            cycle.run()
+        self.assertEqual(grips(events), [])
+
     def test_off_axis_drift_during_approach_is_refused(self):
         calls = {"n": 0}
 
         def drifting(state):
             calls["n"] += 1
             err = _rot(state["pose"][3:]).T @ (BOTTLE - np.array(state["pose"][:3]))
-            lateral = float(err[1]) + (0.0 if calls["n"] <= 1 else 20.0)
+            # the alignment now takes two agreeing looks before it trusts a range; drift starts after them
+            lateral = float(err[1]) + (0.0 if calls["n"] <= 2 else 20.0)
             return {"ok": True, "safe_to_close": True, "error_tool_mm": [float(err[0]), lateral, float(err[2])]}
 
         cycle, left, right, events = build(observe=drifting)

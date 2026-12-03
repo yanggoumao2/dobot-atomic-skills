@@ -351,9 +351,8 @@ def locate_held_bottle(color_bgr: np.ndarray, depth_mm: np.ndarray | None, K: np
 
     rim, method, reason = _find_rim(color_bgr)
     sigma_px = (1.5, 3.0)
-    if rim is None:
-        if down_px is None or segmenter is None:
-            return fail(reason or "no blue rim", image_size=size, notes=notes)
+
+    def side_view() -> BottleView:
         side = _side_view_body(color_bgr, segmenter, prompt, down_px, expected_px, body_diameter_mm,
                                grasp_from_bottom_mm, size, notes)
         if isinstance(side, str):
@@ -362,6 +361,11 @@ def locate_held_bottle(color_bgr: np.ndarray, depth_mm: np.ndarray | None, K: np
         extra = {"rim": None, "rim_method": "side_view", "image_size": size}
         return _finish_view(color_bgr, depth_mm, K, base, extra, notes, "segmenter_mask", area, sigma_px,
                             c, d, n, s, length, t_min, t_max, rim_quality=0.6)
+
+    if rim is None:
+        if down_px is None or segmenter is None:
+            return fail(reason or "no blue rim", image_size=size, notes=notes)
+        return side_view()
     c = np.array(rim.center_px)
     major, minor = rim.axes_px
     extra = {"rim": _rim_dict(rim), "rim_method": method, "image_size": size}
@@ -378,6 +382,13 @@ def locate_held_bottle(color_bgr: np.ndarray, depth_mm: np.ndarray | None, K: np
         covering = [cand for cand in candidates
                     if (cv2.dilate(cand[0], np.ones((31, 31), np.uint8)) & probe).any()]
         if not covering:
+            # 12-02 20:37: the "rim" was a teal cup in the background (score 0.08) while the bottle's own
+            # rim was above the frame. A blue blob off the bottle is a distractor, not a reason to stop:
+            # drop it and measure the bottle from its side silhouette, as with no rim in view.
+            if down_px is not None:
+                notes.append(f"blue blob at {[round(float(v)) for v in c]} is off the bottle mask: "
+                             "ignored as a distractor, side view used")
+                return side_view()
             return fail("segmenter mask does not cover the blue rim", **extra, notes=notes)
         covering.sort(key=lambda cand: -cand[1])
         if len(covering) > 1 and covering[1][1] >= 0.85 * covering[0][1]:
@@ -616,7 +627,10 @@ def _finish_view(color_bgr, depth_mm, K, base, extra, notes, source, area, sigma
         valid_fraction = float(valid.mean()) if vals.size else 0.0
         if valid.sum() >= 15 and valid_fraction >= 0.3:
             z_depth = float(np.median(vals[valid])) + radius   # front surface + radius ~ axis
-            if abs(z_depth - z_width) <= 0.2 * z_width:
+            # 12-02 21:00: through the glass the depth read the background only ~40 mm behind the width
+            # range (inside the old 20 % = 57 mm), so the range flipped between 143 (width) and 204 mm
+            # (depth) from frame to frame and the alignment was refused. Depth only when it nearly agrees.
+            if abs(z_depth - z_width) <= max(10.0, 0.05 * z_width):
                 z, range_source, z_sigma = z_depth, "depth", max(4.0, 0.03 * z_depth)
             else:
                 notes.append(f"depth {z_depth:.0f} mm disagrees with width range {z_width:.0f} mm "

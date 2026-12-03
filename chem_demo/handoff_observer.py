@@ -147,6 +147,7 @@ class RightWristObserver:
         result = {"ok": bool(error.ok), "safe_to_close": bool(error.ok and error.gates_pass),
                   "reason": error.reason, "confidence": error.confidence,
                   "calibration_validity": error.calibration_validity,
+                  "range_source": view.range_source,        # "width" or "depth" (glass shows background)
                   "evidence": f"right_obs_{self.count:03d}.json"}
         if error.ok:
             pose = state.get("pose")
