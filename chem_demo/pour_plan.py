@@ -6,12 +6,19 @@ the bottle's lip, not about the tool axis: the J6 turn is compensated by a trans
 stays put above the beaker while the bottle tips (a pure J6 turn would swing the mouth ~94 mm
 round the grasp and walk the stream across a ~45 mm beaker mouth).
 
-Phases (right base frame, controller conventions: Tool0 = flange, RPY = Rz@Ry@Rx in degrees):
-  lift      straight up from the hold until the bottle bottom clears the target rim
-  transit   horizontal, upright, to a side hover beside the beaker (bodies apart in XY)
-  pretilt   lip slides from the side hover onto its pour point while the bottle tips to theta_pre
-  pour      tip about the fixed lip theta_pre -> theta_max
-then the same samples backwards to the hold pose (the existing handback/reset expects that pose).
+Phases (right base frame, controller conventions: Tool0 = flange, RPY = Rz@Ry@Rx in degrees).
+Default style "beaker" (Kunyu 12-03: pour the bottle the way the left arm pours the beaker, which has
+never spilled; see run_beaker_lift.Planner.plan_pour):
+  lift      straight up from the hold until the bottle bottom clears the highest rim
+  transit   horizontal, upright, until the lip is high above its pour point
+  pretilt   tip about the lip to theta_pre (45) up there, far from everything; nothing flows yet
+  down      keep the tilt, straight down until the lip is pivot_above over the pour point
+  flow      tip about the lip theta_pre -> flow_from (60) at that height
+  pour      tip on to theta_max while the lip comes down onto the pour point; the last
+            lip_fixed_last_deg (the fast part) with the lip fixed there
+Style "side" (until 12-03): transit to a side hover beside the beaker; pretilt slides the lip from
+there onto its pour point while tipping to theta_pre; pour tips about the fixed lip to theta_max.
+Then the same samples backwards to the hold pose (the existing handback/reset expects that pose).
 
 Kinematics are injected like chem_demo.handoff_plan (``ik(xyz, rpy, seed) -> joints`` raising
 RuntimeError); offline use chem_demo.nova2_model.ik_numeric, which matches the controller's
@@ -45,6 +52,7 @@ BODY_STRAIGHT_MM = 95.0         # bottom -> start of the shoulder
 NECK_RADIUS_MM = 22.5           # GL45 neck outer radius (guess); the lip sits on it
 NECK_START_MM = 112.0           # shoulder ends, neck begins
 GRASP_ABOVE_BOTTOM_MM = 40.0
+FAST_LAST_DEG = 10.0            # the last part of the tilt runs fast (run_pour) with the lip fixed
 HOLD_SHIFT_MM = 10.0            # bottle position along the tool axis is known to about this
 BALANCE_RADIUS_MM = 110.0       # balance footprint around the beaker (ESTIMATE)
 PAN_TOP_CW = 339.73             # right base, fingertip touch on the right pan rim (2026-11-20), cw
@@ -91,6 +99,13 @@ class PourConfig:
     grasp_up_mm: float = 0.0
     grasp_along_pour_mm: float = 0.0
     max_radius_mm: float = 640.0      # right flange horizontal radius guard (as the handoff planner)
+    # "beaker" style (default) as run_beaker_lift: PRE_TILT 45 high up, pivot to FLOW_FROM 60 with the lip
+    # PIVOT_ABOVE over the pour point, lip down onto the pour point while tipping, fixed for the fast end.
+    style: str = "beaker"
+    high_pretilt_candidates_deg: tuple[float, ...] = (45.0, 40.0, 50.0)
+    pivot_above_candidates_mm: tuple[float, ...] = (60.0, 80.0, 40.0)
+    flow_from_deg: float = 60.0
+    lip_fixed_last_deg: float = FAST_LAST_DEG
 
     def to_dict(self) -> dict[str, Any]:
         return {f.name: getattr(self, f.name) for f in fields(self)}
@@ -117,6 +132,9 @@ class PourPlan:
     min_clearance: dict[str, float]       # smallest margin per check over the whole path
     rejected: dict[str, int]
     config: dict[str, Any] = field(default_factory=dict)
+    style: str = "side"
+    pivot_above_mm: float = 0.0           # beaker style: lip over the pour point while pivoting to flow_from
+    flow_from_deg: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {f.name: getattr(self, f.name) for f in fields(self)}
@@ -243,7 +261,7 @@ class PourGeometry:
         return p, rpy, self.upright_points(point, frac, shift), lip
 
 
-TILT_PHASES = ("pretilt", "pour")
+TILT_PHASES = ("pretilt", "down", "flow", "pour")
 
 
 # ----------------------------------------------------------------------------- planning
@@ -265,6 +283,40 @@ def _sample_path(geo: PourGeometry, cfg: PourConfig, lip_target: np.ndarray, the
     line("transit", lifted, side_grasp, 0.0, 0.0, 0.0, 1.0)
     line("pretilt", side_grasp + geo.lip_offset, lip_target, 0.0, theta_pre, 1.0, 1.0)
     line("pour", lip_target, lip_target, theta_pre, cfg.theta_max_deg, 1.0, 1.0)
+    return out
+
+
+def _sample_path_beaker(geo: PourGeometry, cfg: PourConfig, lip_target: np.ndarray, theta_pre: float,
+                        transit_dz: float, pivot_above: float) -> list[tuple[str, float, float, np.ndarray]]:
+    """Beaker style: (phase, theta, yaw fraction, point) samples hold -> theta_max."""
+    fixed_from = cfg.theta_max_deg - cfg.lip_fixed_last_deg
+    if not theta_pre < cfg.flow_from_deg < fixed_from:
+        raise ValueError(f"need pretilt {theta_pre} < flow_from {cfg.flow_from_deg} < {fixed_from}")
+    out: list[tuple[str, float, float, np.ndarray]] = [("hold", 0.0, 0.0, geo.grasp.copy())]
+    lifted = geo.grasp + np.array([0.0, 0.0, transit_dz])
+    lip_hi = lip_target + geo.up * pivot_above
+    # upright with the lip straight above lip_hi, no lower than the transit height
+    lip_over = np.array([lip_hi[0], lip_hi[1], max(lip_hi[2], lifted[2] + geo.lip_offset[2])])
+    over = lip_over - geo.lip_offset
+
+    def line(phase: str, a: np.ndarray, b: np.ndarray, t0: float, t1: float, f0: float, f1: float) -> None:
+        n = max(1, math.ceil(float(np.linalg.norm(b - a)) / cfg.step_mm - 1e-9),
+                math.ceil(abs(t1 - t0) / cfg.step_deg - 1e-9), math.ceil(abs(geo.yaw * (f1 - f0)) / cfg.step_deg - 1e-9))
+        for i in range(1, n + 1):
+            s = i / n
+            out.append((phase, t0 + (t1 - t0) * s, f0 + (f1 - f0) * s, a + (b - a) * s))
+
+    line("lift", geo.grasp, lifted, 0.0, 0.0, 0.0, 0.0)
+    risen = np.array([lifted[0], lifted[1], over[2]])
+    if over[2] > lifted[2] + 0.5:
+        line("transit", lifted, risen, 0.0, 0.0, 0.0, 0.0)
+    line("transit", risen, over, 0.0, 0.0, 0.0, 1.0)
+    line("pretilt", lip_over, lip_over, 0.0, theta_pre, 1.0, 1.0)
+    if lip_over[2] > lip_hi[2] + 0.5:
+        line("down", lip_over, lip_hi, theta_pre, theta_pre, 1.0, 1.0)
+    line("flow", lip_hi, lip_hi, theta_pre, cfg.flow_from_deg, 1.0, 1.0)
+    line("pour", lip_hi, lip_target, cfg.flow_from_deg, fixed_from, 1.0, 1.0)
+    line("pour", lip_target, lip_target, fixed_from, cfg.theta_max_deg, 1.0, 1.0)
     return out
 
 
@@ -292,8 +344,17 @@ def plan_pour(hold_xyz: Sequence[float], hold_rpy: Sequence[float], hold_joints:
             side_grasp = np.array([side_axis[0], side_axis[1], geo.grasp[2] + transit_dz])
             lip_xy = axis_xy - geo.d * cfg.lip_back_mm
             lip_target = np.array([lip_xy[0], lip_xy[1], beaker.top_z + height])
-            for theta_pre in cfg.pretilt_candidates_deg:
-                samples = _sample_path(geo, cfg, lip_target, theta_pre, transit_dz, side_grasp)
+            if cfg.style == "beaker":
+                tries = [(t, a) for t in cfg.high_pretilt_candidates_deg for a in cfg.pivot_above_candidates_mm]
+            elif cfg.style == "side":
+                tries = [(t, 0.0) for t in cfg.pretilt_candidates_deg]
+            else:
+                raise ValueError(f"unknown pour style {cfg.style!r}")
+            for theta_pre, above in tries:
+                if cfg.style == "beaker":
+                    samples = _sample_path_beaker(geo, cfg, lip_target, theta_pre, transit_dz, above)
+                else:
+                    samples = _sample_path(geo, cfg, lip_target, theta_pre, transit_dz, side_grasp)
                 try:
                     steps, margins = _check(samples, geo, cfg, arm_cfg, beaker, others, ik, fk, hold_joints, other_arm)
                 except _Reject as exc:
@@ -305,7 +366,8 @@ def plan_pour(hold_xyz: Sequence[float], hold_rpy: Sequence[float], hold_joints:
                                 lip_above_rim_mm=height, theta_pre_deg=theta_pre, theta_max_deg=cfg.theta_max_deg,
                                 yaw_deg=yaw, pour_dir=[round(float(v), 5) for v in geo.d],
                                 tilt_axis=[round(float(v), 5) for v in geo.k], beaker=beaker.to_dict(),
-                                min_clearance=margins, rejected=rejected, config=cfg.to_dict())
+                                min_clearance=margins, rejected=rejected, config=cfg.to_dict(), style=cfg.style,
+                                pivot_above_mm=above, flow_from_deg=cfg.flow_from_deg if cfg.style == "beaker" else 0.0)
     raise PourInfeasible(f"no pour path passed the checks: {rejected}", rejected)
 
 
@@ -385,7 +447,7 @@ def side_view_svg(plan: PourPlan, hold_xyz: Sequence[float], hold_rpy: Sequence[
     def uv(pt: np.ndarray) -> tuple[float, float]:
         return float(pt @ d) - ox, float(pt[2])
 
-    shown = [s for s in plan.steps if s["phase"] in ("pretilt", "pour")]
+    shown = [s for s in plan.steps if s["phase"] in TILT_PHASES]
     shown = shown[::max(1, len(shown) // 8)] + [plan.steps[-1]]
     us, vs = [], []
     outlines = []
@@ -419,7 +481,7 @@ def side_view_svg(plan: PourPlan, hold_xyz: Sequence[float], hold_rpy: Sequence[
     for s, flat in outlines:
         pts = np.array(flat)
         hull = _hull(pts)
-        colour = "#999" if s["phase"] == "hold" else ("#e07b00" if s["phase"] == "pretilt" else "#c0262d")
+        colour = "#999" if s["phase"] == "hold" else ("#e07b00" if s["phase"] in ("pretilt", "down", "flow") else "#c0262d")
         path = " ".join(f"{X(a):.1f},{Y(b):.1f}" for a, b in hull)
         parts.append(f'<polygon points="{path}" fill="none" stroke="{colour}" stroke-width="1.5"/>')
     lip = np.asarray(plan.lip_xyz, float)

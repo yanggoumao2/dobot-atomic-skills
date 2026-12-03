@@ -5,9 +5,14 @@ horizontal, bottle upright), the left arm at the photo pose, both arms disabled 
 
   --preflight            read-only: top frame -> GPU worker locates the vessels again (the balances
                          move between sessions), plan with controller IK queries, save plan + picture.
-  --live --until side    lift, carry the bottle upright beside the beaker, take top + front frames, back.
-  --live --until pretilt ... and tip to the pre-tilt with the lip over the beaker (no liquid flows yet).
+  --live --until side    lift, carry the bottle upright to its transit end (beaker style: high above the
+                         beaker; side style: beside it), take top + front frames, back.
+  --live --until pretilt ... and tip to the last angle before liquid flows (beaker style: 60 deg with
+                         the lip pivot_above over the beaker; side style: the pre-tilt at the pour point).
   --live                 full pour: tip about the lip to theta_max, dwell, the same way back to the hold.
+
+Pour styles (--pour-style, pour_plan docstring): "beaker" (default, 12-03) moves like the beaker pour of
+run_beaker_lift; "side" is the motion used until 12-03.
 
 The right arm stays in the IK branch it is in (every sample is sent as a JointMovJ to the planned
 joints); the pour needs the wrist-up branch (J4 above the flange), which the handoff has to choose
@@ -31,10 +36,12 @@ import numpy as np
 
 from chem_demo.gripper_geometry import FINGERTIP_FROM_FLANGE_MM, table_z_real
 from chem_demo.handoff_plan import HandoffConfig, _rot, _tool_axis, arm_capsules_in
-from chem_demo.pour_plan import PourConfig, PourInfeasible, PourPlan, Vessel, plan_pour, reverse_steps, side_view_svg
+from chem_demo.pour_plan import (FAST_LAST_DEG, PourConfig, PourInfeasible, PourPlan, Vessel, plan_pour, reverse_steps,
+                                 side_view_svg)
 
 POUR_DATA = Path(__file__).resolve().parents[1] / "calibration-data" / "chem-demo" / "pour"
 RIGHT_SPEED_PERCENT = 16
+PRE_FLOW = ("pretilt", "down", "flow")   # tilt phases before any liquid flows
 # The tilt from the pre-tilt (60 deg, nothing flows yet) to the full tilt runs faster than the rest
 # (Kunyu 12-02: a slow pour lets the liquid run down the outside of the bottle). Global SpeedFactor and
 # SpeedJ/AccJ for that phase only; 16 % x 50 % = 8 % before, 30 % x 80 % = 24 % (3x) now.
@@ -45,7 +52,7 @@ POUR_FAST_JOINT = 80
 # 12-02 20:1x (Kunyu): with little water in the bottle nothing flowed during the slow part; it only came
 # out once the 90->120 fast part started and gushed past the beaker. Slow almost all the way; only the
 # last POUR_FAST_LAST_DEG before the full tilt (about the last second) runs fast.
-POUR_FAST_LAST_DEG = 10.0
+POUR_FAST_LAST_DEG = FAST_LAST_DEG   # the planner keeps the lip fixed over exactly this last part
 # 12-02 19:32: even at the normal speed the full bottle gushed out at the start of the pour and shot past
 # the beaker (Kunyu). The pre-tilt and the tilt up to the last POUR_FAST_LAST_DEG run at half that speed.
 POUR_SLOW_FACTOR = 8
@@ -145,8 +152,10 @@ def check_hold(state: Mapping[str, Any], jaw: int, window: Sequence[int]) -> lis
 
 
 def phases(plan: PourPlan, until: str | None) -> list[tuple[str, list[dict[str, Any]]]]:
-    """Forward samples grouped by phase, cut after ``until`` (side = end of transit)."""
-    stop_after = {"side": "transit", "pretilt": "pretilt", None: "pour"}[until]
+    """Forward samples grouped by phase, cut after ``until`` (side = end of transit; pretilt = the last
+    tilt before liquid flows: "flow" in the beaker style, "pretilt" in the side style)."""
+    has_flow = any(s["phase"] == "flow" for s in plan.steps)
+    stop_after = {"side": "transit", "pretilt": "flow" if has_flow else "pretilt", None: "pour"}[until]
     groups: list[tuple[str, list[dict[str, Any]]]] = []
     for step in plan.steps[1:]:
         if groups and groups[-1][0] == stop_after and step["phase"] != stop_after:
@@ -262,7 +271,8 @@ def _run(args, directory: Path, outcome: dict) -> bool:
 
 def pour_config(args) -> PourConfig:
     kw = dict(theta_max_deg=args.theta_max, grasp_along_tool_mm=args.grasp_shift_mm, grasp_up_mm=args.grasp_up_mm,
-              grasp_along_pour_mm=args.grasp_pour_mm, lip_back_mm=args.lip_back_mm)
+              grasp_along_pour_mm=args.grasp_pour_mm, lip_back_mm=args.lip_back_mm,
+              style=getattr(args, "pour_style", "beaker"))
     if getattr(args, "fast_plan", False):
         # The combination that passed every real run so far first: ~40 IK queries instead of ~380.
         kw.update(lip_heights_mm=(40.0, 35.0, 45.0, 50.0, 30.0, 60.0), pretilt_candidates_deg=(60.0, 50.0, 40.0))
@@ -361,6 +371,16 @@ def execute_pour(right, sight, plan, beaker, *, until, dwell_s, jaw, jaw_change_
         print(f"{name} 完成，右爪 {now}", flush=True)
 
     groups = segments(forward, continuous=until is None)
+    if until is not None:
+        # rehearsals: one group per phase, the beaker style's high pretilt/down/flow named pretilt
+        merged: list[tuple[str, list[dict[str, Any]]]] = []
+        for name, steps in groups:
+            name = "pretilt" if name in PRE_FLOW else name
+            if merged and merged[-1][0] == name == "pretilt":
+                merged[-1][1].extend(steps)
+            else:
+                merged.append((name, list(steps)))
+        groups = merged
     if until is None and len(forward) > 1 and forward[-1][0] == "pour":
         # pour on its own, in two parts: slow up to POUR_FAST_LAST_DEG before the full tilt, then only
         # that last bit fast (the last drops run out cleanly instead of dribbling)
@@ -368,8 +388,9 @@ def execute_pour(right, sight, plan, beaker, *, until, dwell_s, jaw, jaw_change_
         fast_from = float(plan.theta_max_deg) - POUR_FAST_LAST_DEG
         slow = [s for s in pour_steps if float(s.get("theta_deg", 0.0)) <= fast_from + 1e-6]
         quick = [s for s in pour_steps if float(s.get("theta_deg", 0.0)) > fast_from + 1e-6]
-        before = [(n, st) for n, st in forward[:-1] if n != "pretilt"]
-        pretilt = [st for n, st in forward[:-1] if n == "pretilt"]
+        # beaker style: pretilt (high up) + down + flow are one slow blended motion, like the pretilt
+        before = [(n, st) for n, st in forward[:-1] if n not in PRE_FLOW]
+        pretilt = [st for n, st in forward[:-1] if n in PRE_FLOW]
         groups = [("+".join(n for n, _ in before), [s for _, st in before for s in st])] if before else []
         groups += [("pretilt", [s for st in pretilt for s in st])] if pretilt else []
         groups += [("pour", slow)] if slow else []
@@ -388,10 +409,15 @@ def execute_pour(right, sight, plan, beaker, *, until, dwell_s, jaw, jaw_change_
             if _reply_status(getattr(right.rig.dashboard, cmd)(value)) != 0:
                 raise RuntimeError(f"{cmd} 未被控制器确认")
 
+    beaker_style = getattr(plan, "style", "side") == "beaker"
+    labels = {"pretilt": (f"高处绕瓶口预倾 {plan.theta_pre_deg:.0f}° → 竖直下降 → 绕瓶口转到 {plan.flow_from_deg:.0f}°"
+                          f"（瓶口在倒液点上方 {plan.pivot_above_mm:.0f} mm）") if beaker_style else "pretilt",
+              "pour": (f"绕瓶口慢倒到 {float(plan.theta_max_deg) - POUR_FAST_LAST_DEG:.0f}°（瓶口同时降到倒液点，"
+                       f"杯口上方 {plan.lip_above_rim_mm:.0f} mm）") if beaker_style else "pour"}
     for name, steps in groups:
         if name in ("pretilt", "pour"):
             slow()
-            print(f"{name} 慢速：全局 {POUR_SLOW_FACTOR}%", flush=True)
+            print(f"{labels[name]} 慢速：全局 {POUR_SLOW_FACTOR}%", flush=True)
         if name == "pour_fast":
             fast(True)
             print(f"倾倒最后 {POUR_FAST_LAST_DEG:.0f}°（>{float(plan.theta_max_deg) - POUR_FAST_LAST_DEG:.0f}°）提速：全局 {POUR_FAST_FACTOR}%，关节 {POUR_FAST_JOINT}%", flush=True)
@@ -448,6 +474,9 @@ def add_pour_arguments(parser, *, defaults_measured: bool = False) -> None:
     parser.add_argument("--grasp-pour-mm", type=float, default=m[2], help="瓶子在爪中比模型沿倾倒方向多出的距离")
     parser.add_argument("--lip-back-mm", type=float, default=PourConfig.lip_back_mm,
                         help="唇边目标点离杯轴往回收的距离（沿倾倒方向）")
+    parser.add_argument("--pour-style", choices=("beaker", "side"), default="beaker",
+                        help="beaker（默认，12-03 起）：照烧杯倒液——目标上方高处预倾 45°、竖直下降、绕瓶口转到 60°、"
+                             "边倒边把瓶口降到倒液点、最后瓶口不动提速；side：12-03 之前的侧面平移预倾")
 
 
 def main(argv=None) -> int:

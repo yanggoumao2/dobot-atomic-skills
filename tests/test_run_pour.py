@@ -33,6 +33,71 @@ class SegmentsTest(unittest.TestCase):
         groups = segments(forward, continuous=False)
         self.assertEqual([g[0] for g in groups], ["lift", "transit", "pretilt"])
 
+    def test_beaker_style_full_pour_groups_pre_flow_tilts_then_slow_and_fast_pour(self):
+        """execute_pour's grouping with a recording fake arm: nothing reaches a controller."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from chem_demo import run_pour
+
+        steps, i = [], 0
+        for name, thetas in (("lift", [0, 0]), ("transit", [0, 0]), ("pretilt", [20, 45]), ("down", [45, 45]),
+                             ("flow", [52, 60]), ("pour", [80, 100, 110, 115, 120])):
+            for t in thetas:
+                i += 1
+                steps.append({"index": i, "phase": name, "theta_deg": t, "xyz": [0, 0, i], "rpy": [0, 0, 0],
+                              "joints": [i] * 6})
+        plan = SimpleNamespace(steps=[{"index": 0, "phase": "hold", "theta_deg": 0, "xyz": [0, 0, 0], "rpy": [0, 0, 0],
+                                       "joints": [0] * 6}] + steps,
+                               theta_max_deg=120.0, theta_pre_deg=45.0, flow_from_deg=60.0, pivot_above_mm=60.0,
+                               lip_above_rim_mm=40.0, lip_xyz=[0, 0, 0], style="beaker")
+        moved, speeds = [], []
+
+        class Dash:
+            def __getattr__(self, cmd):
+                return lambda value: speeds.append((cmd, value, len(moved))) or "0,{},SpeedFactor();"
+
+        class Arm:
+            rig = SimpleNamespace(dashboard=Dash())
+
+            def move_joint(self, xyz, rpy, joints):
+                moved.append(joints[0])
+
+            def wait(self, *a, **k):
+                pass
+
+            def read(self):
+                return {"pose": [0, 0, moved[-1], 0, 0, 0]}
+
+            def gripper_position(self):
+                return 180
+
+        group_ends = []
+        real_read = Arm.read
+        with patch("chem_demo.run_handoff._joint_speed", lambda arm: speeds.append(("normal", 0, len(moved)))), \
+                patch("chem_demo.run_neck_pick._stop_key", lambda: False), \
+                patch("task_skills.chemistry.driver._reply_status", lambda reply: 0), \
+                patch("task_skills.run_cartesian_jog._rotation_angle_deg", lambda a, b: 0.0), \
+                patch.object(Arm, "read", lambda self: (group_ends.append(moved[-1]), real_read(self))[1]), \
+                patch.object(run_pour, "lip_overlay", lambda *a: None), \
+                patch("time.sleep", lambda s: None):
+            sight = SimpleNamespace(top_frame=lambda: __import__("numpy").zeros((2, 2, 3), "uint8"))
+            import cv2  # noqa: F401 - execute_pour writes the photos with cv2
+            from tempfile import TemporaryDirectory
+            with TemporaryDirectory() as tmp, patch("cv2.imwrite", lambda *a: True):
+                ok = run_pour.execute_pour(Arm(), sight, plan, None, until=None, dwell_s=0.0, jaw=180,
+                                           jaw_change_limit=8, directory=__import__("pathlib").Path(tmp),
+                                           outcome={}, front=lambda name: None)
+        self.assertTrue(ok)
+        forward = list(range(1, len(steps) + 1))
+        self.assertEqual(moved[:len(forward)], forward)                   # every planned sample, in order
+        # groups end after lift+transit (4), pretilt+down+flow (10), pour slow to 110 (13), fast (15), back (0)
+        self.assertEqual(group_ends, [4, 10, 13, 15, 0])
+        slow_at = [n for cmd, v, n in speeds if cmd == "SpeedFactor" and v == run_pour.POUR_SLOW_FACTOR]
+        fast_at = [n for cmd, v, n in speeds if cmd == "SpeedFactor" and v == run_pour.POUR_FAST_FACTOR]
+        self.assertEqual(slow_at, [4, 10])        # slow from the high pretilt on, and for the pour up to 110
+        self.assertEqual(fast_at, [13])           # only the last 10 deg fast
+
     def test_way_back_retraces_every_sample_to_the_hold(self):
         forward = _forward()
         back = way_back(forward, {"index": 0, "phase": "hold"})

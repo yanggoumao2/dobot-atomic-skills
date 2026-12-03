@@ -118,7 +118,10 @@ class GeometryTest(unittest.TestCase):
         np.testing.assert_allclose(geo.v_p + geo.v_R @ (geo.hold_R.T @ pad), geo.grasp, atol=1e-9)
 
 
-FAST = PourConfig(lip_heights_mm=(30.0,), pretilt_candidates_deg=(60.0,), yaw_candidates_deg=(0.0,))
+# the motion used until 12-03 (side hover, lip slides onto its pour point while tipping)
+FAST = PourConfig(lip_heights_mm=(30.0,), pretilt_candidates_deg=(60.0,), yaw_candidates_deg=(0.0,), style="side")
+# the default since 12-03: as the beaker pour (high pretilt, down, pivot to 60, lip down while tipping)
+BEAKER_STYLE = PourConfig(lip_heights_mm=(30.0, 40.0), yaw_candidates_deg=(0.0,))
 
 
 class PlanTest(unittest.TestCase):
@@ -146,6 +149,63 @@ class PlanTest(unittest.TestCase):
         with self.assertRaises(PourInfeasible):
             plan_pour(HOLD_XYZ, HOLD_RPY, ik_numeric(HOLD_XYZ, HOLD_RPY, WRIST_UP), near, OBSTACLES,
                       ik_numeric, fk=fk_pose, cfg=FAST)
+
+
+class BeakerStylePlanTest(unittest.TestCase):
+    """Kunyu 12-03: the bottle pours the way the beaker does (run_beaker_lift.Planner.plan_pour)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.plan = plan_pour(HOLD_XYZ, HOLD_RPY, ik_numeric(HOLD_XYZ, HOLD_RPY, WRIST_UP), BEAKER, OBSTACLES,
+                             ik_numeric, fk=fk_pose, cfg=BEAKER_STYLE)
+
+    def by_phase(self, name):
+        return [s for s in self.plan.steps if s["phase"] == name]
+
+    def test_phase_order_mirrors_the_beaker_pour(self):
+        order = []
+        for s in self.plan.steps:
+            if not order or order[-1] != s["phase"]:
+                order.append(s["phase"])
+        self.assertEqual(self.plan.style, "beaker")
+        self.assertIn(order, (["hold", "lift", "transit", "pretilt", "down", "flow", "pour"],
+                              ["hold", "lift", "transit", "pretilt", "flow", "pour"]))
+        self.assertGreaterEqual(min(self.plan.min_clearance.values()), 0.0)
+        for a, b in zip(self.plan.steps, self.plan.steps[1:]):
+            self.assertLessEqual(max(abs(math.remainder(x - y, 360.0)) for x, y in zip(a["joints"], b["joints"])), 15.0)
+
+    def test_pretilt_happens_high_above_the_pour_point_and_nothing_flows_before_60(self):
+        plan = self.plan
+        hi = np.asarray(plan.lip_xyz) + [0.0, 0.0, plan.pivot_above_mm]
+        pre = self.by_phase("pretilt")
+        self.assertAlmostEqual(pre[-1]["theta_deg"], plan.theta_pre_deg)
+        self.assertLessEqual(plan.theta_pre_deg, 50.0)
+        self.assertLess(max(math.dist(s["lip"], pre[0]["lip"]) for s in pre), 1e-3)     # about the lip
+        self.assertGreaterEqual(pre[0]["lip"][2], hi[2] - 1e-6)                         # at or above lip_hi
+        self.assertLess(math.dist(pre[0]["lip"][:2], hi[:2]), 1e-3)                    # straight above it
+        flow = self.by_phase("flow")
+        self.assertLess(max(math.dist(s["lip"], hi) for s in flow), 1e-3)
+        self.assertAlmostEqual(flow[-1]["theta_deg"], BEAKER_STYLE.flow_from_deg)
+
+    def test_lip_comes_down_onto_the_pour_point_and_stays_for_the_fast_end(self):
+        plan = self.plan
+        pour = self.by_phase("pour")
+        z = [s["lip"][2] for s in pour]
+        self.assertTrue(all(b <= a + 1e-6 for a, b in zip(z, z[1:])))                # only goes down
+        fixed_from = plan.theta_max_deg - BEAKER_STYLE.lip_fixed_last_deg
+        fast = [s for s in pour if s["theta_deg"] >= fixed_from - 1e-6]
+        self.assertTrue(fast)
+        self.assertLess(max(math.dist(s["lip"], plan.lip_xyz) for s in fast), 1e-3)
+        self.assertAlmostEqual(pour[-1]["theta_deg"], plan.theta_max_deg)
+        self.assertEqual(plan.steps[plan.pour_start_index]["phase"], "pour")
+
+    def test_rehearsal_pretilt_stops_before_liquid_flows(self):
+        from chem_demo.run_pour import phases, way_back
+        names = [n for n, _ in phases(self.plan, "pretilt")]
+        self.assertEqual(names[-1], "flow")
+        self.assertNotIn("pour", names)
+        back = way_back(phases(self.plan, None), self.plan.steps[0])
+        self.assertEqual(back[-1]["joints"], self.plan.steps[0]["joints"])
 
 
 if __name__ == "__main__":
