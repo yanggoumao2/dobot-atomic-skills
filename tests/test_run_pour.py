@@ -80,7 +80,7 @@ class SegmentsTest(unittest.TestCase):
 
         group_ends = []
         real_read = Arm.read
-        with patch("chem_demo.run_handoff._joint_speed", lambda arm: speeds.append(("normal", 0, len(moved)))), \
+        with patch("chem_demo.run_handoff._joint_speed", lambda arm: speeds.append(("normal", 0, len(moved), at[0]))), \
                 patch("chem_demo.run_neck_pick._stop_key", lambda: False), \
                 patch("task_skills.chemistry.driver._reply_status", lambda reply: 0), \
                 patch("task_skills.run_cartesian_jog._rotation_angle_deg", lambda a, b: 0.0), \
