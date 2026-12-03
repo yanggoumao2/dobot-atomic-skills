@@ -391,7 +391,10 @@ def _check(samples, geo: PourGeometry, cfg: PourConfig, arm_cfg: HandoffConfig, 
         p, rpy, _, lip = geo.sample(phase, theta, frac, point)
         if math.hypot(p[0], p[1]) > cfg.max_radius_mm:
             raise _Reject(f"{phase}_radius")
-        step = _ik_step(ik, fk, "right", p, rpy, seed, None, arm_cfg)
+        try:
+            step = _ik_step(ik, fk, "right", p, rpy, seed, None, arm_cfg)
+        except _Reject as exc:
+            raise _Reject(f"{phase}_{exc.reason}") from None       # which phase could not be reached
         reason = None if phase == "hold" else body_reject("right", step["joints"], rpy, arm_cfg, other_arm)
         if reason:
             raise _Reject(f"{phase}_{reason}")
