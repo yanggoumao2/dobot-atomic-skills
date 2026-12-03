@@ -230,6 +230,39 @@ class BeakerStylePlanTest(unittest.TestCase):
         self.assertEqual(back[-1]["joints"], self.plan.steps[0]["joints"])
 
 
+class TiltRaiseTest(unittest.TestCase):
+    """12-03: the real lip sat ~55 mm higher than modelled at the pour pose; Kunyu: pour by that estimate."""
+
+    def test_flange_goes_lower_by_the_raise_and_the_half_offset_case_is_checked(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        from chem_demo import pour_plan as pp
+
+        plain = plan_pour(*TODAY_HOLD, TODAY_BEAKER, TODAY_OBSTACLES, ik_numeric, fk=fk_pose, cfg=BEAKER_STYLE)
+        raised_cfg = replace(BEAKER_STYLE, tilt_raise_mm=55.0, lip_heights_mm=(plain.lip_above_rim_mm,),
+                             high_pretilt_candidates_deg=(plain.theta_pre_deg,),
+                             pivot_above_candidates_mm=(plain.pivot_above_mm,))
+        seen = []
+        real = pp.PourGeometry.bottle_points
+
+        def spy(self, theta, lip, shift=0.0, raise_frac=1.0):
+            seen.append(raise_frac)
+            return real(self, theta, lip, shift, raise_frac)
+
+        with patch.object(pp.PourGeometry, "bottle_points", spy):
+            raised = plan_pour(*TODAY_HOLD, TODAY_BEAKER, TODAY_OBSTACLES, ik_numeric, fk=fk_pose, cfg=raised_cfg)
+        self.assertEqual(set(seen), {0.5, 1.0})
+        self.assertEqual(raised.lip_xyz, plain.lip_xyz)              # the REAL lip still goes to the target
+        end_plain, end_raised = plain.steps[-1], raised.steps[-1]
+        self.assertAlmostEqual(end_raised["theta_deg"], end_plain["theta_deg"])
+        np.testing.assert_allclose(np.subtract(end_raised["xyz"], end_plain["xyz"]), [0.0, 0.0, -55.0], atol=1e-3)
+        # upright (transit) samples are unchanged: the raise grows with the tilt only
+        np.testing.assert_allclose([s["xyz"] for s in raised.steps if s["phase"] == "transit"],
+                                   [s["xyz"] for s in plain.steps if s["phase"] == "transit"], atol=1e-6)
+        self.assertGreaterEqual(min(raised.min_clearance.values()), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
 

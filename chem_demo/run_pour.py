@@ -66,6 +66,10 @@ ROD_RADIUS_MM, ROD_ABOVE_RIM_MM = 8.0, 120.0     # glass rod standing in the cen
 RACK_RADIUS_MM, RACK_HEIGHT_MM = 90.0, 110.0     # tube rack footprint / height above the table
 PAN_RADIUS_MM = 110.0                            # balance footprint around a pan beaker
 MEASURED_GRASP_OFFSET_MM = (16.4, 25.3, 19.5)    # bottle in the right jaws vs the model (see add_pour_arguments)
+# 12-03: at the pour pose the real lip sat ~55 mm higher than the model put it (front C920 frames of the
+# 22:47 and 23:21 runs, beaker height as the scale: ~95 mm above the rim instead of 40); Kunyu: no ruler,
+# pour by this estimate (PourConfig.tilt_raise_mm).
+MEASURED_TILT_RAISE_MM = 55.0
 
 
 # ----------------------------------------------------------------------------- pure helpers (tested)
@@ -272,7 +276,7 @@ def _run(args, directory: Path, outcome: dict) -> bool:
 def pour_config(args) -> PourConfig:
     kw = dict(theta_max_deg=args.theta_max, grasp_along_tool_mm=args.grasp_shift_mm, grasp_up_mm=args.grasp_up_mm,
               grasp_along_pour_mm=args.grasp_pour_mm, lip_back_mm=args.lip_back_mm,
-              style=getattr(args, "pour_style", "beaker"))
+              style=getattr(args, "pour_style", "beaker"), tilt_raise_mm=getattr(args, "tilt_raise_mm", 0.0))
     if getattr(args, "fast_plan", False):
         # The combination that passed every real run so far first: ~40 IK queries instead of ~380.
         kw.update(lip_heights_mm=(40.0, 35.0, 45.0, 50.0, 30.0, 60.0), pretilt_candidates_deg=(60.0, 50.0, 40.0))
@@ -474,6 +478,9 @@ def add_pour_arguments(parser, *, defaults_measured: bool = False) -> None:
     parser.add_argument("--grasp-pour-mm", type=float, default=m[2], help="瓶子在爪中比模型沿倾倒方向多出的距离")
     parser.add_argument("--lip-back-mm", type=float, default=PourConfig.lip_back_mm,
                         help="唇边目标点离杯轴往回收的距离（沿倾倒方向）")
+    parser.add_argument("--tilt-raise-mm", type=float, default=MEASURED_TILT_RAISE_MM if defaults_measured else 0.0,
+                        help="倒液姿态下真实瓶子比模型高多少 mm（12-03 正面录像估计 55）；规划把真实瓶口送到目标，"
+                             "碰撞检查同时按一半偏差再查一遍")
     parser.add_argument("--pour-style", choices=("beaker", "side"), default="beaker",
                         help="beaker（默认，12-03 起）：照烧杯倒液——目标上方高处预倾 45°、竖直下降、绕瓶口转到 60°、"
                              "边倒边把瓶口降到倒液点、最后瓶口不动提速；side：12-03 之前的侧面平移预倾")

@@ -106,6 +106,14 @@ class PourConfig:
     pivot_above_candidates_mm: tuple[float, ...] = (60.0, 80.0, 40.0)
     flow_from_deg: float = 60.0
     lip_fixed_last_deg: float = FAST_LAST_DEG
+    # Measured 12-03 (front C920, beaker height as the scale, runs 22:47 and 23:21): at the pour pose the
+    # real lip sat ~95 mm above the rim where the model put it at 40, i.e. the real bottle is ~55 mm
+    # HIGHER than modelled when tipped (the in-hand direction is unknown). Modelled as a world-up offset
+    # growing with the tilt, tilt_raise_mm at theta_max_deg, 0 upright. The commands put the REAL lip on
+    # its target; every bottle clearance is also checked as if the offset were only a fraction of it
+    # (tilt_raise_check_fracs: the bottle lower than estimated must still clear the beaker).
+    tilt_raise_mm: float = 0.0
+    tilt_raise_check_fracs: tuple[float, ...] = (0.5, 1.0)
 
     def to_dict(self) -> dict[str, Any]:
         return {f.name: getattr(self, f.name) for f in fields(self)}
@@ -196,7 +204,10 @@ class PourGeometry:
     """
 
     def __init__(self, hold_xyz: Sequence[float], hold_rpy: Sequence[float], beaker: Vessel, yaw_deg: float = 0.0,
-                 grasp_along_tool_mm: float = 0.0, grasp_up_mm: float = 0.0, grasp_along_pour_mm: float = 0.0):
+                 grasp_along_tool_mm: float = 0.0, grasp_up_mm: float = 0.0, grasp_along_pour_mm: float = 0.0,
+                 tilt_raise_mm: float = 0.0, theta_max_deg: float = 120.0):
+        self.tilt_raise_mm = float(tilt_raise_mm)
+        self.theta_max_deg = float(theta_max_deg)
         self.hold_p = np.asarray(hold_xyz, float)
         self.hold_R = _rot([float(v) for v in hold_rpy])
         self.grasp = self.hold_p + self.hold_R @ np.asarray(pad_offset_flange(), float)
@@ -237,24 +248,34 @@ class PourGeometry:
         n_now = n_now / np.linalg.norm(n_now)
         return (self.frame @ _LOCAL.T).T + grasp_pos + n_now * shift
 
+    def raise_at(self, theta: float) -> np.ndarray:
+        """How much higher (world) the real bottle is than the model at tilt ``theta``."""
+        if self.tilt_raise_mm == 0.0:
+            return np.zeros(3)
+        return self.up * self.tilt_raise_mm * min(1.0, max(0.0, float(theta) / self.theta_max_deg))
+
     # tilted about the lip, full yaw
     def pose(self, theta: float, lip: np.ndarray) -> tuple[np.ndarray, list[float], np.ndarray]:
-        """Flange xyz, flange rpy and the rotation for a tilt ``theta`` with the lip at ``lip``."""
+        """Flange xyz, flange rpy and the rotation for a tilt ``theta`` with the REAL lip at ``lip``
+        (the model lip is put raise_at(theta) lower, where the real one then ends up at ``lip``)."""
         Rt = _rotm(self.k, theta)
-        p = lip + Rt @ (self.v_p - self.lip_hold)
+        p = lip - self.raise_at(theta) + Rt @ (self.v_p - self.lip_hold)
         R = Rt @ self.v_R
         return p, [float(v) for v in matrix_to_euler_zyx(R.tolist())], Rt
 
-    def bottle_points(self, theta: float, lip: np.ndarray, shift: float = 0.0) -> np.ndarray:
+    def bottle_points(self, theta: float, lip: np.ndarray, shift: float = 0.0, raise_frac: float = 1.0) -> np.ndarray:
+        """Bottle surface with the real lip at ``lip``; ``raise_frac`` < 1: if the real offset were only
+        that fraction of tilt_raise_mm (the bottle then hangs lower than estimated)."""
         Rt = _rotm(self.k, theta)
         local = (self.frame @ _LOCAL.T).T + self.grasp + self.n * shift
-        return lip + (Rt @ (local - self.lip_hold).T).T
+        return lip - self.raise_at(theta) * (1.0 - raise_frac) + (Rt @ (local - self.lip_hold).T).T
 
-    def sample(self, phase: str, theta: float, frac: float, point: np.ndarray, shift: float = 0.0):
+    def sample(self, phase: str, theta: float, frac: float, point: np.ndarray, shift: float = 0.0,
+               raise_frac: float = 1.0):
         """(flange xyz, flange rpy, bottle points, lip) for one path sample."""
         if phase in TILT_PHASES:
             p, rpy, _ = self.pose(theta, point)
-            return p, rpy, self.bottle_points(theta, point, shift), point
+            return p, rpy, self.bottle_points(theta, point, shift, raise_frac), point
         p, R = self.upright(point, frac)
         rpy = [float(v) for v in matrix_to_euler_zyx(R.tolist())]
         lip = point + _rotm(self.up, self.yaw * frac) @ (_rotm(self.up, -self.yaw) @ self.lip_offset)
@@ -336,7 +357,7 @@ def plan_pour(hold_xyz: Sequence[float], hold_rpy: Sequence[float], hold_joints:
     for height in cfg.lip_heights_mm:
         for yaw in cfg.yaw_candidates_deg:
             geo = PourGeometry(hold_xyz, hold_rpy, beaker, yaw, cfg.grasp_along_tool_mm, cfg.grasp_up_mm,
-                               cfg.grasp_along_pour_mm)
+                               cfg.grasp_along_pour_mm, cfg.tilt_raise_mm, cfg.theta_max_deg)
             # bottom above the highest rim on the way + margin
             transit_dz = max(0.0, highest + cfg.transit_clear_mm - (geo.grasp[2] - GRASP_ABOVE_BOTTOM_MM))
             # side hover: bottle beside the beaker along -d, lined up with it along the tool axis
@@ -399,8 +420,10 @@ def _check(samples, geo: PourGeometry, cfg: PourConfig, arm_cfg: HandoffConfig, 
         if reason:
             raise _Reject(f"{phase}_{reason}")
         seed = step["joints"]
-        for shift in ((0.0,) if phase == "hold" else (-cfg.hold_shift_mm, 0.0, cfg.hold_shift_mm)):
-            pts = geo.sample(phase, theta, frac, point, shift)[2]
+        fracs = cfg.tilt_raise_check_fracs if (phase in TILT_PHASES and cfg.tilt_raise_mm) else (1.0,)
+        for shift, rf in [(sh, rf) for sh in ((0.0,) if phase == "hold" else (-cfg.hold_shift_mm, 0.0, cfg.hold_shift_mm))
+                          for rf in fracs]:
+            pts = geo.sample(phase, theta, frac, point, shift, rf)[2]
             note("bottle_table", float(pts[:, 2].min()) - table, cfg.obstacle_clear_mm, f"{phase}_bottle_table")
             note("bottle_target", _cylinder_gap(pts, beaker), cfg.rim_clear_mm, f"{phase}_bottle_hits_beaker")
             for o in others:
@@ -443,7 +466,8 @@ def side_view_svg(plan: PourPlan, hold_xyz: Sequence[float], hold_rpy: Sequence[
                   obstacles: Sequence[Vessel] = ()) -> str:
     """Section in the pour plane (horizontal d, vertical z) with bottle outlines along the path."""
     geo = PourGeometry(hold_xyz, hold_rpy, beaker, plan.yaw_deg, plan.config.get("grasp_along_tool_mm", 0.0),
-                       plan.config.get("grasp_up_mm", 0.0), plan.config.get("grasp_along_pour_mm", 0.0))
+                       plan.config.get("grasp_up_mm", 0.0), plan.config.get("grasp_along_pour_mm", 0.0),
+                       plan.config.get("tilt_raise_mm", 0.0), plan.theta_max_deg)
     d = geo.d
     ox = float(np.array([beaker.x, beaker.y, 0.0]) @ d)
 
