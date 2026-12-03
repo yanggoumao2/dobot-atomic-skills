@@ -120,8 +120,20 @@ class GeometryTest(unittest.TestCase):
 
 # the motion used until 12-03 (side hover, lip slides onto its pour point while tipping)
 FAST = PourConfig(lip_heights_mm=(30.0,), pretilt_candidates_deg=(60.0,), yaw_candidates_deg=(0.0,), style="side")
-# the default since 12-03: as the beaker pour (high pretilt, down, pivot to 60, lip down while tipping)
-BEAKER_STYLE = PourConfig(lip_heights_mm=(30.0, 40.0), yaw_candidates_deg=(0.0,))
+# the default since 12-03: as the beaker pour (high pretilt, down, pivot to 60, lip down while tipping),
+# with the measured bottle-in-hand offsets the live runs use (run_pour.MEASURED_GRASP_OFFSET_MM)
+BEAKER_STYLE = PourConfig(lip_heights_mm=(40.0,), yaw_candidates_deg=(0.0,), grasp_along_tool_mm=16.4,
+                          grasp_up_mm=25.3, grasp_along_pour_mm=19.5)
+# 2026-12-03 22:47 run (handoff/run-20261203_224747-70d51abd39): executed hold after the handoff and the
+# scene the run located. (The 11-21 scene above has the target 692 mm out: the lip can't reach above it.)
+TODAY_HOLD = ([-48.2732, -465.6847, 249.5885], [0.0, 90.0, -95.8876],
+              [-77.9508, -33.4738, -79.4621, -67.173, -72.0872, -89.9324])
+TODAY_BEAKER = Vessel("left_beaker", 43.02, -589.69, 26.90, 159.73, 248.03)
+TODAY_OBSTACLES = [Vessel("right_beaker", 69.66, -270.16, 28.64, 159.73, 240.73),
+                   Vessel("right_beaker_balance", 69.66, -270.16, 110.00, 60.18, 159.73),
+                   Vessel("centre_beaker", -290.17, -377.74, 42.37, 60.18, 93.01),
+                   Vessel("centre_rod", -290.17, -377.74, 8.00, 93.01, 213.01),
+                   Vessel("rack", -328.50, -253.90, 90.00, 60.18, 170.18)]
 
 
 class PlanTest(unittest.TestCase):
@@ -156,8 +168,11 @@ class BeakerStylePlanTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.plan = plan_pour(HOLD_XYZ, HOLD_RPY, ik_numeric(HOLD_XYZ, HOLD_RPY, WRIST_UP), BEAKER, OBSTACLES,
-                             ik_numeric, fk=fk_pose, cfg=BEAKER_STYLE)
+        cls.plan = plan_pour(*TODAY_HOLD, TODAY_BEAKER, TODAY_OBSTACLES, ik_numeric, fk=fk_pose, cfg=BEAKER_STYLE)
+        cls.side = plan_pour(*TODAY_HOLD, TODAY_BEAKER, TODAY_OBSTACLES, ik_numeric, fk=fk_pose,
+                             cfg=PourConfig(lip_heights_mm=(40.0,), pretilt_candidates_deg=(60.0,), yaw_candidates_deg=(0.0,),
+                                            grasp_along_tool_mm=16.4, grasp_up_mm=25.3, grasp_along_pour_mm=19.5,
+                                            style="side"))
 
     def by_phase(self, name):
         return [s for s in self.plan.steps if s["phase"] == name]
@@ -198,6 +213,13 @@ class BeakerStylePlanTest(unittest.TestCase):
         self.assertLess(max(math.dist(s["lip"], plan.lip_xyz) for s in fast), 1e-3)
         self.assertAlmostEqual(pour[-1]["theta_deg"], plan.theta_max_deg)
         self.assertEqual(plan.steps[plan.pour_start_index]["phase"], "pour")
+
+    def test_same_pour_point_and_the_bottle_keeps_further_from_the_target_than_the_side_slide(self):
+        """Same lip target as the 22:47 side-style plan; that one's pretilt slide passed 3.2 mm (over the
+        8 mm limit) from the target beaker, the beaker style keeps tens of mm."""
+        self.assertEqual(self.plan.lip_xyz, self.side.lip_xyz)
+        self.assertLess(self.side.min_clearance["bottle_target"], 10.0)
+        self.assertGreater(self.plan.min_clearance["bottle_target"], 20.0)
 
     def test_rehearsal_pretilt_stops_before_liquid_flows(self):
         from chem_demo.run_pour import phases, way_back
