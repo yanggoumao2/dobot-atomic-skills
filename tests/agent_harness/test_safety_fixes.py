@@ -159,6 +159,22 @@ class StopRecovery(unittest.TestCase):
         tmp.cleanup()
 
 
+class ObserveOnly(unittest.TestCase):
+    def test_observe_only_refuses_motion_and_gripper_but_allows_planning(self):
+        log, driver, backend, service, tmp = live_service()
+        service.observe_only = True
+        for name, params in (("goto_pose", {"arm": "right", "xyz": [-100, -450, 400], "rpy": DOWN}),
+                             ("move_waypoints", {"arm": "right", "waypoints": [[[-100, -450, 400], DOWN]]}),
+                             ("move_joints", {"arm": "right", "joints": [0, 0, 0, 0, 0, 0]}),
+                             ("open_gripper", {"arm": "right"}), ("close_gripper", {"arm": "right", "code": 100})):
+            out = service.handle(name, params)
+            self.assertEqual(out.get("reason"), "observe_only", name)
+        self.assertFalse([e for e in log if e[0] in ("MovL", "JointMovJ", "grip", "open_session")])
+        self.assertTrue(service.handle("validate", {"arm": "right", "waypoints": [[[-100, -450, 400], DOWN]]})["ok"])
+        self.assertTrue(service.handle("info", {})["observe_only"])
+        tmp.cleanup()
+
+
 class ModeGating(unittest.TestCase):
     def test_moving_arm_must_be_idle_enabled(self):
         log, driver, backend, service, tmp = live_service()

@@ -81,6 +81,9 @@ class HarnessService:
         self.obs: dict[str, dict] = {}
         self.counter = 0
         self.t0 = time.time()
+        self.observe_only = False            # --observe-only: refuse every motion and gripper command (rehearsals)
+
+    ACTUATING = frozenset({"goto_pose", "move_waypoints", "move_joints", "open_gripper", "close_gripper"})
 
     # ------------------------------------------------------------------ dispatch + logging
     def handle(self, name: str, params: dict) -> dict:
@@ -88,6 +91,9 @@ class HarnessService:
         self._tl.seq = self.stop_seq         # stop generation at the moment this request arrived
         try:
             fn = getattr(self, f"api_{name}", None)
+            if self.observe_only and name in self.ACTUATING:
+                raise Refused("observe_only", f"this server runs with --observe-only: {name} is refused, nothing moved",
+                              hint="This session is a look-and-plan rehearsal. Use validate_motion to check a plan instead of executing it.")
             if fn is None:
                 out = {"ok": False, "reason": "unknown_endpoint", "detail": f"no endpoint {name!r}"}
             else:
@@ -110,11 +116,11 @@ class HarnessService:
 
     # ------------------------------------------------------------------ info
     def api_ping(self) -> dict:
-        return {"ok": True, "backend": self.backend.name, "uptime_s": round(time.time() - self.t0, 1), "run_dir": str(self.run_dir),
+        return {"ok": True, "backend": self.backend.name, "observe_only": self.observe_only, "uptime_s": round(time.time() - self.t0, 1), "run_dir": str(self.run_dir),
                 "stop_file": (self.run_root / self.limits.stop_file).exists()}
 
     def api_info(self) -> dict:
-        return {"ok": True, "backend": self.backend.name, "live": self.backend.live, "run_dir": str(self.run_dir),
+        return {"ok": True, "backend": self.backend.name, "live": self.backend.live, "observe_only": self.observe_only, "run_dir": str(self.run_dir),
                 "frames": "world = right-arm base frame, mm, rpy degrees R=Rz(rz)Ry(ry)Rx(rx), real controller Z (flange)",
                 "arms": list(ARMS), "cameras": list(CAMERAS), "limits": self.limits.to_json(),
                 "calibration": self.calib.describe(), "scene": self.scene.describe(),
@@ -436,12 +442,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--session", default=None, help="top-camera calibration session folder (default: the demo's)")
     p.add_argument("--fake-images", default=None, help="folder with top/left_wrist/right_wrist/front .png for the fake backend")
     p.add_argument("--synthetic-calibration", action="store_true", help="fake mode without calibration-data (documented approximations)")
+    p.add_argument("--observe-only", action="store_true", help="refuse every motion and gripper command (look-and-plan rehearsal)")
     args = p.parse_args(argv)
     if args.backend == "live" and args.host not in ("127.0.0.1", "localhost", "::1"):
         raise SystemExit(f"--host {args.host} refused: the live server (real arms) may only bind to loopback; use the ssh -L tunnel")
     if args.backend == "live" and args.synthetic_calibration:
         raise SystemExit("--synthetic-calibration is for fake mode only")
     service = build_service(args)
+    service.observe_only = bool(args.observe_only)
     httpd = ThreadingHTTPServer((args.host, args.port), make_handler(service))
     httpd.daemon_threads = True
 
@@ -450,7 +458,7 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGTERM, shutdown)
     print(f"agent_harness server: backend={service.backend.name} http://{args.host}:{args.port} run_dir={service.run_dir} "
-          f"STOP file={service.run_root / service.limits.stop_file}", flush=True)
+          f"STOP file={service.run_root / service.limits.stop_file}" + (" OBSERVE-ONLY" if service.observe_only else ""), flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
