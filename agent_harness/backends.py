@@ -318,6 +318,16 @@ class LiveBackend(Backend):
         report.update(self._wait_stationary(a))
         if self.driver is not None:
             self.driver._stop_requested = False        # driver.stop() latches it; later dashboard retries must not fail on it
+        # 2026-12-07 on the rig: after StopScript the controller accepted the next MovL but never executed it (mode 5, no
+        # motion for 54 s). The phone-remote code (task_skills/mobile_arm.py _clear_alarm) always follows StopScript with
+        # ClearError before moving again; do the same, only once the arm is stationary.
+        if report.get("stationary"):
+            try:
+                from task_skills.chemistry.driver import _reply_status
+                reply = a.rig.dashboard.ClearError()
+                report["clear_error"] = "ok" if _reply_status(reply) == 0 else f"not acknowledged: {reply!r}"
+            except Exception as error:  # noqa: BLE001
+                report["clear_error"] = f"failed: {error}"
         self.log(f"halted {a.arm}: {report}")
         return report
 
