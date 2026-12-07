@@ -501,9 +501,21 @@ class LiveBackend(Backend):
                 depth = cv2.resize(depth.astype(np.float32), (1280, 720), interpolation=cv2.INTER_NEAREST)
                 if TOP_ROTATE_180:
                     color, depth = cv2.rotate(color, cv2.ROTATE_180), cv2.rotate(depth, cv2.ROTATE_180)
-                return {"color": color, "depth": depth, "K": c.top_K, "dist": c.top_dist, "T_world_cam": c.T_world_top,
-                        "notes": ["top depth: 848x480 aligned depth resized to 1280x720 (nearest) and rotated 180 deg with the colour; "
-                                  "intrinsics are the calibrated 1280x720 K"]}
+                notes = ["top depth: 848x480 aligned depth resized to 1280x720 (nearest) and rotated 180 deg with the colour; "
+                         "intrinsics are the calibrated 1280x720 K"]
+                # The top D405 sits ~1 m above the table, beyond its short-range sweet spot: raw depth is 1-3 % short and the
+                # bias changes frame to frame (2026-12-07: table read at Z 67-86 instead of 60.18). Rescale every frame so the
+                # visible table lands on its known plane (residual about +-6 mm, p5-p95, on recorded frames).
+                from .depth_check import fit_scale
+                fit = fit_scale(c, depth, model="scale")
+                if fit["table_pixels"] >= 5000 and 0.9 < fit["coef"][0] < 1.1:
+                    depth = depth * fit["coef"][0]
+                    notes.append(f"depth rescaled x{fit['coef'][0]:.4f} to the table plane Z=60.18 ({fit['table_pixels']} table pixels; "
+                                 f"raw table Z {fit['table_z_raw_median']} -> {fit['table_z_corrected_median']}, "
+                                 f"p5-p95 {fit['table_z_corrected_p5_p95']}); expect a few mm of depth noise at this range")
+                else:
+                    notes.append(f"depth NOT rescaled (table fit unusable: {fit}); raw top depth can be 10-30 mm off in Z")
+                return {"color": color, "depth": depth, "K": c.top_K, "dist": c.top_dist, "T_world_cam": c.T_world_top, "notes": notes}
             if camera in ("left_wrist", "right_wrist"):
                 from chem_demo.wrist_camera import LiveWristCamera
                 arm = camera.split("_")[0]
