@@ -70,7 +70,7 @@ avoid passing arguments. Run folder (client): images, depth `.npy`, masks, `call
 |---|---|
 | `connect(url=None, run_dir=None, raise_on_refusal=False)` | ping dict; creates the run folder |
 | `get_info()` | frames, limits (speed cap, workspace box, clearances), calibration notes, scene, gripper codes |
-| `get_observation(camera)` | camera in `top, left_wrist, right_wrist, front`. dict with `rgb_path`, `depth_path` (float32 mm `.npy`, 0 invalid, None for front), `K`, `dist`, `T_world_cam` (None if uncalibrated), `width/height`, `timestamp`, `notes`, `arm_states`. Top 1280x720 (use `dist`), wrist 848x480 undistorted, front 1920x1080 uncalibrated |
+| `get_observation(camera)` | top depth is rescaled every frame so the visible table lands on Z = 60.18 (raw D405 depth at ~1 m reads 1-3 % short; residual about +-6 mm), see `notes`. camera in `top, left_wrist, right_wrist, front`. dict with `rgb_path`, `depth_path` (float32 mm `.npy`, 0 invalid, None for front), `K`, `dist`, `T_world_cam` (None if uncalibrated), `width/height`, `timestamp`, `notes`, `arm_states`. Top 1280x720 (use `dist`), wrist 848x480 undistorted, front 1920x1080 uncalibrated |
 | `segment_sam3_text_prompt(camera_or_obs, text, threshold=None)` | `{"masks": [{"mask" bool HxW, "mask_path", "box", "score", "area_px"}], "obs"}` |
 | `segment_sam3_point_prompt(obs, points, labels=None)` | same shape; points `[[u, v]]`, labels 1 fg / 0 bg |
 | `point_prompt_molmo(obs, text)` | `{"points": [[u, v]], "raw_text"}` pixel coordinates |
@@ -82,10 +82,10 @@ avoid passing arguments. Run folder (client): images, depth `.npy`, masks, `call
 | `goto_pose(arm, xyz, rpy, speed=None, payload=None, blend=0)` | straight line (MovL); `blend > 0` is refused (`blend_not_allowed`); a declared payload is remembered per arm until its gripper opens |
 | `move_waypoints(arm, [(xyz, rpy), ...], speed=None, payload=None, blend=0)` | queued continuous legs; all validated before the first moves |
 | `move_joints(arm, joints, speed=None, payload=None)` | JointMovJ |
-| `validate_motion(arm, waypoints=None, joints=None, ...)` | dry run, nothing moves |
+| `validate_motion(arm, waypoints=None, joints=None, ..., start_joints=None)` | dry run, nothing moves; `start_joints` checks the path as if the arm started there (chain stages with the previous dry run's `end_joints`) |
 | `open_gripper(arm)`, `close_gripper(arm, code=..., width_mm=...)` | start/target/final code and width; stopping short of the target means something is between the pads (feedback only, not proof of a grasp) |
 | `stop(latch=False)` | StopScript on enabled arms |
-| `get_scene()`, `set_obstacles([...])` | register vertical-cylinder obstacles; `allow_links=["fingers", "gripper"]` for objects you mean to touch |
+| `get_scene()`, `set_obstacles([...])` | register vertical-cylinder obstacles; `allow_links=["fingers", "gripper", "payload"]` for objects you mean to touch. An entry named `rack`, `left_balance` or `right_balance` REPLACES that default (e.g. the rack with `allow_links=["payload"]` while pulling a rod out of a tube); `set_obstacles([])` restores the defaults |
 | `rpy_to_matrix, matrix_to_rpy, pose_to_matrix, matrix_to_pose` | the controller's Euler convention as numpy |
 
 `speed` is the controller speed percent (SpeedFactor with SpeedL/AccL or SpeedJ/AccJ): default 10, **server cap 30**. `payload =
@@ -105,7 +105,7 @@ What is checked before anything moves: finite inputs; speed cap; leg length (<= 
 (x in +-560, y in -860..-100, z in 80..650, radius <= 650); then every 10 mm / 10 deg along each straight leg (joint moves every 5 deg):
 IK from the previous sample (controller `InverseSolution` live, `nova2_model` fake), branch-flip detector (15 deg), joint limits, elbow
 fold, wrist singularity (J5 within 5 deg of 0/180), and capsule collisions of the arm links, gripper and payload against the table
-(15 mm), the far partition, static furniture, your obstacles (12 mm) and the other arm held at its current pose (30 mm). Limits are in
+(15 mm; a held payload only 3 mm), the far partition, static furniture, your obstacles (12 mm) and the other arm held at its current pose (30 mm). Limits are in
 `limits.py`; `--limits file.json` overrides them.
 
 ## Hardware checks pending (supervised, not testable offline)
