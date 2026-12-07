@@ -178,7 +178,7 @@ class LiveWiring(unittest.TestCase):
     def test_waypoints_are_queued_then_awaited_once(self):
         out = self.service.handle("move_waypoints", {"arm": "right", "waypoints": [[[-100, -450, 400], DOWN], [[-100, -480, 400], DOWN]], "speed": 12})
         self.assertTrue(out["ok"], out)
-        self.assertEqual(self.log[0], ("open_session", "right", False))        # enabled lazily, never homed
+        self.assertEqual(self.log[0], ("open_session", "right", False, False))  # enabled lazily, never homed, fresh session
         self.assertEqual(self.log[1], ("CP", 0))                                # blend reset BEFORE anything moves
         self.assertEqual(self.log[2], ("speed", 12, "linear"))
         self.assertEqual([e[0] for e in self.log[3:6]], ["MovL", "MovL", "wait"])
