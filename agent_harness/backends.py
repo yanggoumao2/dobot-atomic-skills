@@ -1,0 +1,391 @@
+"""Hardware backends: ``FakeBackend`` (offline simulator) and ``LiveBackend`` (real arms/cameras).
+
+Both expose the same small surface, in each ARM'S OWN BASE FRAME (world conversion and every safety
+decision live in server.py / validator.py, not here):
+
+    read_state(arm) -> {"joints", "pose" (xyz+rpy), "mode", "enabled", "error"}
+    fk_base(arm, joints), ik_base(arm, xyz, rpy, seed) (raises IKError)
+    run_cartesian(arm, legs, speed, blend, should_stop) / run_joints(arm, joints, speed, should_stop)
+    gripper_code(arm), set_gripper(arm, code, speed)
+    capture(camera) -> {"color" BGR uint8, "depth" float32 mm | None, "K", "dist", "T_world_cam" | None, "notes"}
+    stop(), close()
+
+LiveBackend reuses: task_skills.run_cartesian_jog.LiveArm (lease-guarded session, strict MovL echo,
+state reads, StopScript) over one shared task_skills.chemistry.driver.LiveDriver; the Feetech gripper
+through the same driver call the demo uses (codes 0..255, 255 open); chem_demo.cameras.grab_realsense /
+grab_c920 and chem_demo.wrist_camera.LiveWristCamera for images.
+"""
+from __future__ import annotations
+
+import math
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+import numpy as np
+
+from . import frames as F
+from . import kin
+from .calib import Calibration, ROOT
+
+CAMERAS = ("top", "left_wrist", "right_wrist", "front")
+MM_PER_CODE = 91.6 / 255.0          # chem_demo.run_beaker_lift: code 255 = fully open = 91.6 mm between pads
+GRIP_OPEN = 255
+
+
+class IKError(RuntimeError):
+    pass
+
+
+class MotionAborted(RuntimeError):
+    """Stop requested (STOP file or stop() call) while a motion was running."""
+
+
+class Backend:
+    name = "base"
+    live = False
+
+    def __init__(self, calib: Calibration):
+        self.calib = calib
+
+    def fk_base(self, arm: str, joints: Sequence[float]) -> tuple[list[float], list[float]]:
+        return kin.fk(joints)
+
+    def ik_base(self, arm: str, xyz: Sequence[float], rpy: Sequence[float], seed: Sequence[float]) -> list[float]:
+        try:
+            return kin.ik(xyz, rpy, seed)
+        except RuntimeError as error:
+            raise IKError(str(error)) from None
+
+    def close(self) -> None:
+        pass
+
+
+# ============================================================================================ fake
+class FakeBackend(Backend):
+    """Simulated arms (nova2_model kinematics, instantaneous moves), recorded camera frames, fake gripper."""
+    name = "fake"
+    SNAP = ROOT / "calibration-data" / "chem-demo" / "snap-20261121_110109"
+
+    def __init__(self, calib: Calibration, snap_dir: Path | None = None):
+        super().__init__(calib)
+        from task_skills.layout import physical_nova_home_degrees
+        self.snap = Path(snap_dir) if snap_dir else self.SNAP
+        self.joints = {a: [float(v) for v in physical_nova_home_degrees(a)] for a in ("left", "right")}
+        self.code = {"left": GRIP_OPEN, "right": GRIP_OPEN}
+        self.history: list[dict] = []
+        self._top_depth: np.ndarray | None = None
+        self.stopped = False
+
+    def set_joints(self, arm: str, joints: Sequence[float]) -> None:
+        self.joints[arm] = [float(v) for v in joints]
+
+    def read_state(self, arm: str) -> dict:
+        xyz, rpy = kin.fk(self.joints[arm])
+        return {"joints": list(self.joints[arm]), "pose": [*xyz, *rpy], "mode": 5, "enabled": True, "error": None, "source": "fake"}
+
+    def run_cartesian(self, arm, legs, speed, blend, should_stop, step_hook: Callable | None = None) -> dict:
+        for leg in legs:
+            if should_stop():
+                raise MotionAborted("stop requested")
+            self.history.append({"arm": arm, "kind": "cartesian", "xyz": leg["xyz"], "rpy": leg["rpy"], "speed": speed})
+            self.joints[arm] = [float(v) for v in leg["joints"]]
+        return {"state": self.read_state(arm)}
+
+    def run_joints(self, arm, joints, speed, should_stop) -> dict:
+        if should_stop():
+            raise MotionAborted("stop requested")
+        self.history.append({"arm": arm, "kind": "joints", "joints": list(joints), "speed": speed})
+        self.joints[arm] = [float(v) for v in joints]
+        return {"state": self.read_state(arm)}
+
+    def gripper_code(self, arm: str) -> int:
+        return self.code[arm]
+
+    def set_gripper(self, arm: str, code: int, speed: int) -> dict:
+        start = self.code[arm]
+        self.code[arm] = int(code)
+        self.history.append({"arm": arm, "kind": "gripper", "code": int(code), "speed": speed})
+        return {"start": start, "target": int(code), "final": int(code)}
+
+    def stop(self) -> dict:
+        self.stopped = True
+        return {"stopped": True, "backend": "fake"}
+
+    # ------------------------------------------------------------------ cameras
+    def _read(self, name: str, flags: int = 1):
+        import cv2
+        path = self.snap / name
+        return cv2.imread(str(path), flags) if path.exists() else None
+
+    def _synthetic_color(self, w: int, h: int, seed: int) -> np.ndarray:
+        rng = np.random.default_rng(seed)
+        base = np.linspace(40, 200, w, dtype=np.float32)[None, :, None] * np.ones((h, 1, 3), np.float32)
+        base += rng.normal(0, 6, (h, w, 3)).astype(np.float32)
+        return np.clip(base, 0, 255).astype(np.uint8)
+
+    def top_depth(self) -> np.ndarray:
+        """Depth (mm, z along the optical axis) of the empty table plane seen by the top camera."""
+        if self._top_depth is None:
+            w, h = 1280, 720
+            c = self.calib
+            uu, vv = np.meshgrid(np.arange(w), np.arange(h))
+            n = F.undistort_normalized(np.column_stack([uu.ravel(), vv.ravel()]).astype(float), c.top_K, c.top_dist)
+            d_world = np.column_stack([n, np.ones(len(n))]) @ c.T_world_top[:3, :3].T
+            z_table = 60.18
+            s = (z_table - c.T_world_top[2, 3]) / d_world[:, 2]
+            depth = np.where(s > 0, s, 0.0).reshape(h, w).astype(np.float32)   # z_cam = s (ray scale at z_cam = 1)
+            depth[(depth < 100) | (depth > 3000)] = 0.0
+            self._top_depth = depth
+        return self._top_depth
+
+    def capture(self, camera: str) -> dict:
+        import cv2
+        c = self.calib
+        notes = ["FAKE backend: recorded/synthetic frame, not the current scene"]
+        if camera == "top":
+            color = self._read("top.png")
+            if color is None:
+                color = self._synthetic_color(1280, 720, 1)
+            return {"color": color, "depth": self.top_depth().copy(), "K": c.top_K, "dist": c.top_dist,
+                    "T_world_cam": c.T_world_top, "notes": notes + ["top depth is synthetic: empty table plane"]}
+        if camera in ("left_wrist", "right_wrist"):
+            arm = camera.split("_")[0]
+            color = self._read(f"{camera}.png")
+            if color is None:
+                color = self._synthetic_color(1280, 720, 2)
+            depth = self._read(f"{camera}_depth.png", cv2.IMREAD_UNCHANGED)
+            depth = depth.astype(np.float32) if depth is not None else np.full(color.shape[:2], 400.0, np.float32)
+            K = np.array([[652.5, 0, color.shape[1] / 2], [0, 652.5, color.shape[0] / 2], [0, 0, 1.0]])
+            he = c.wrist.get(arm)
+            if he is not None:
+                T = c.wrist_T_world_cam(arm, self.read_state(arm)["pose"])
+            else:
+                from chem_demo.wrist_camera import SIM_T_FLANGE_CAMERA
+                pose = self.read_state(arm)["pose"]
+                T = c.T_world_base(arm) @ F.pose_to_matrix(pose[:3], pose[3:]) @ F.translate_z(F.FINGERTIP_FROM_FLANGE_MM) @ SIM_T_FLANGE_CAMERA
+                notes.append("wrist T_world_cam uses the simulator mount (SIM_T_FLANGE_CAMERA), no real hand-eye")
+            return {"color": color, "depth": depth, "K": K, "dist": np.zeros(5), "T_world_cam": T, "notes": notes}
+        if camera == "front":
+            color = self._read("front.png")
+            if color is None:
+                color = self._synthetic_color(1920, 1080, 3)
+            return {"color": color, "depth": None, "K": None, "dist": None, "T_world_cam": None,
+                    "notes": notes + ["front C920 is not calibrated: observer image only"]}
+        raise ValueError(f"unknown camera {camera!r}; use one of {CAMERAS}")
+
+
+# ============================================================================================ live
+class LiveBackend(Backend):
+    """Real hardware. Construction takes the device lease; arms are enabled lazily on first motion."""
+    name = "live"
+    live = True
+
+    def __init__(self, calib: Calibration, profile: dict | None = None, arm_factory: Callable | None = None,
+                 camera_factory: Callable | None = None, allow_live: bool = False, log: Callable[[str], None] = print):
+        super().__init__(calib)
+        if not allow_live:
+            raise RuntimeError("LiveBackend refuses to start without --allow-live")
+        import json
+        if profile is None:
+            from task_skills.run_cartesian_jog import DEFAULT_PROFILE
+            profile = json.loads(Path(DEFAULT_PROFILE).read_text(encoding="utf-8"))
+        self.profile = profile
+        self.log = log
+        self._arms: dict[str, Any] = {}
+        self._lock = threading.RLock()
+        self._wrist_cams: dict[str, Any] = {}
+        self._camera_factory = camera_factory
+        self.driver = None
+        self._arm_factory = arm_factory
+        self._setup()
+
+    def _setup(self) -> None:
+        if self._arm_factory is not None:           # injected arms (tests): no lease, no network
+            self.driver = None
+            for arm in ("left", "right"):
+                self._arms[arm] = self._arm_factory(arm)
+            return
+        from task_skills.chemistry.driver import LiveDriver
+        from task_skills.device_lease import DeviceLease
+        from task_skills.run_cartesian_jog import LiveArm, start_refusal
+        from chem_demo.bottle_observation import read_passive_robot_state
+        # refuse if any arm is in an unstartable mode (alarm, e-stop) -- same gate as the demo
+        for arm in ("left", "right"):
+            state = read_passive_robot_state(self.profile["arms"][arm]["ip"])
+            problem = start_refusal(state["mode"])
+            if problem:
+                raise RuntimeError(f"{arm} arm: {problem}")
+        self.driver = LiveDriver(self.profile, allow_live=True, confirmation=lambda: True, log=self.log)
+        lease = DeviceLease(path=self.driver._lock_path, purpose="agent-harness")
+        lease.acquire()          # raises if another process (demo, gateway) holds the rig
+        self.driver._lease = lease
+        speed = int(self.profile["arms"]["left"].get("speed_default", 10))
+
+        class SharedLiveArm(LiveArm):
+            """LiveArm over the ONE shared driver (one device lease for both arms)."""
+            def __init__(self, profile, arm, speed, driver, log):
+                self.profile, self.arm, self.speed, self.log = profile, arm, speed, log
+                self.session_open = False
+                self.driver = driver
+                self.rig = driver._rig(arm, profile, with_motion=False)
+
+        for arm in ("left", "right"):
+            self._arms[arm] = SharedLiveArm(self.profile, arm, speed, self.driver, self.log)
+
+    # ------------------------------------------------------------------ state
+    def _session(self, arm: str):
+        a = self._arms[arm]
+        if not a.session_open:
+            self.log(f"{arm}: opening session (EnableRobot, no homing)")
+            a.open_session(home=False)
+        return a
+
+    def read_state(self, arm: str) -> dict:
+        with self._lock:
+            st = self._arms[arm].read()
+        mode = st.get("mode")
+        return {"joints": [float(v) for v in st["joints"]], "pose": [float(v) for v in st["pose"]], "mode": mode,
+                "enabled": mode in (5, 7), "error": "controller alarm (RobotMode 9)" if mode == 9 else None,
+                "source": st.get("source")}
+
+    def fk_base(self, arm, joints):
+        try:
+            with self._lock:
+                f = self._arms[arm].forward(list(joints))
+            return [float(v) for v in f["xyz"]], [float(v) for v in f["rpy"]]
+        except Exception:  # noqa: BLE001 - fall back to the offline model (0.3 mm)
+            return kin.fk(joints)
+
+    def ik_base(self, arm, xyz, rpy, seed):
+        try:
+            with self._lock:
+                return [float(v) for v in self._arms[arm].plan([float(v) for v in xyz], [float(v) for v in rpy], [float(v) for v in seed])]
+        except Exception as error:  # noqa: BLE001
+            raise IKError(f"controller InverseSolution failed: {error}") from None
+
+    # ------------------------------------------------------------------ motion
+    def _wait(self, a, xyz, rpy, joints, should_stop, timeout):
+        from task_skills.run_cartesian_jog import JogStopped
+        try:
+            a.wait(list(xyz), list(rpy), list(joints), should_stop, timeout_s=timeout)
+        except JogStopped as error:
+            raise MotionAborted(str(error)) from None
+
+    def run_cartesian(self, arm, legs, speed, blend, should_stop) -> dict:
+        from task_skills.chemistry.driver import _reply_status
+        with self._lock:
+            a = self._session(arm)
+            a.driver._configure_speed(a.rig, int(speed), linear=True)
+            a.speed = int(speed)
+            if blend and _reply_status(a.rig.dashboard.CP(int(blend))) != 0:
+                raise RuntimeError("CP blend not acknowledged by the controller")
+            try:
+                prev = np.array(a.read()["pose"][:3])
+                total = 0.0
+                for leg in legs:
+                    if should_stop():
+                        raise MotionAborted("stop requested")
+                    a.move([float(v) for v in leg["xyz"]], [float(v) for v in leg["rpy"]], [float(v) for v in leg["joints"]])
+                    total += float(np.linalg.norm(np.array(leg["xyz"]) - prev))
+                    prev = np.array(leg["xyz"])
+                last = legs[-1]
+                timeout = min(300.0, max(30.0, total / (0.8 * speed) + 20.0))
+                self._wait(a, last["xyz"], last["rpy"], last["joints"], should_stop, timeout)
+            finally:
+                if blend:
+                    _reply_status(a.rig.dashboard.CP(0))
+            st = a.settle()
+        return {"state": {"joints": st["joints"], "pose": st["pose"], "mode": st["mode"]}}
+
+    def run_joints(self, arm, joints, speed, should_stop) -> dict:
+        with self._lock:
+            a = self._session(arm)
+            a.driver._configure_speed(a.rig, int(speed), linear=False)
+            a.speed = int(speed)
+            xyz, rpy = self.fk_base(arm, joints)
+            a.move_joint(xyz, rpy, [float(v) for v in joints])
+            here = np.array(a.read()["joints"])
+            span = float(np.max(np.abs(np.array(joints) - here)))
+            self._wait(a, xyz, rpy, joints, should_stop, min(300.0, max(30.0, span / (0.5 * speed) + 20.0)))
+            st = a.settle()
+        return {"state": {"joints": st["joints"], "pose": st["pose"], "mode": st["mode"]}}
+
+    # ------------------------------------------------------------------ gripper
+    def gripper_code(self, arm: str) -> int:
+        with self._lock:
+            return int(self._arms[arm].gripper_position())
+
+    def set_gripper(self, arm: str, code: int, speed: int) -> dict:
+        with self._lock:
+            a = self._arms[arm]
+            before = a.gripper_position()
+            a.driver._gripper_move(a.rig, a.profile, int(code), int(speed))
+            out = a.driver._wait_for_gripper(a.rig, a.profile, before, int(code))
+        return {"start": out["start"], "target": out["target"], "final": out["final"]}
+
+    def stop(self) -> dict:
+        report = {}
+        for arm, a in self._arms.items():
+            if getattr(a, "session_open", False):
+                try:
+                    a.stop()
+                    report[arm] = "StopScript sent"
+                except Exception as error:  # noqa: BLE001
+                    report[arm] = f"stop failed: {error}"
+        return {"stopped": True, "arms": report}
+
+    def close(self) -> None:
+        for arm, a in self._arms.items():
+            try:
+                a.close()       # disables if enabled; releases the lease when the driver closes
+            except Exception as error:  # noqa: BLE001
+                self.log(f"{arm}: close error {error}")
+        for cam in self._wrist_cams.values():
+            try:
+                cam.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            if self.driver is not None:
+                self.driver.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------------ cameras (one-shot; never streaming while the gripper moves)
+    def capture(self, camera: str) -> dict:
+        if self._camera_factory:
+            return self._camera_factory(camera, self)
+        import cv2
+        from chem_demo.cameras import TOP_ROTATE_180, grab_c920, grab_realsense, load_roles
+        c = self.calib
+        roles = load_roles()
+        with self._lock:
+            if camera == "top":
+                color, depth, _ = grab_realsense(roles["top"], width=848, height=480, depth=True)   # as run_dropper.grab_top_rgbd
+                color = cv2.resize(color, (1280, 720), interpolation=cv2.INTER_LINEAR)
+                depth = cv2.resize(depth.astype(np.float32), (1280, 720), interpolation=cv2.INTER_NEAREST)
+                if TOP_ROTATE_180:
+                    color, depth = cv2.rotate(color, cv2.ROTATE_180), cv2.rotate(depth, cv2.ROTATE_180)
+                return {"color": color, "depth": depth, "K": c.top_K, "dist": c.top_dist, "T_world_cam": c.T_world_top,
+                        "notes": ["top depth: 848x480 aligned depth resized to 1280x720 (nearest) and rotated 180 deg with the colour; "
+                                  "intrinsics are the calibrated 1280x720 K"]}
+            if camera in ("left_wrist", "right_wrist"):
+                from chem_demo.wrist_camera import LiveWristCamera
+                arm = camera.split("_")[0]
+                cam = self._wrist_cams.get(camera)
+                if cam is None:
+                    cam = self._wrist_cams[camera] = LiveWristCamera(roles[camera])
+                frame = cam.grab(require_fresh_pair=True)
+                cam.pause()          # D405s and gripper FTDIs share one USB hub (run_beaker_lift note)
+                pose = self.read_state(arm)["pose"]
+                T = c.wrist_T_world_cam(arm, pose)
+                notes = [] if T is not None else [f"{arm} wrist hand-eye calibration file missing: T_world_cam is None, depth only in camera frame"]
+                return {"color": frame["color"], "depth": frame["depth"].astype(np.float32), "K": np.array(cam.K, float),
+                        "dist": np.zeros(5), "T_world_cam": T, "notes": notes + ["colour/depth are undistorted by LiveWristCamera"]}
+            if camera == "front":
+                return {"color": grab_c920(), "depth": None, "K": None, "dist": None, "T_world_cam": None,
+                        "notes": ["front C920 is not calibrated: observer image only"]}
+        raise ValueError(f"unknown camera {camera!r}; use one of {CAMERAS}")
