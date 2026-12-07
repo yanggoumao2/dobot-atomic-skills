@@ -307,21 +307,24 @@ class LiveBackend(Backend):
             time.sleep(self.STATIONARY_POLL_S)
         return {"stationary": False, "mode": mode}
 
-    def _halt(self, a) -> dict:
-        """StopScript this arm and wait until it is stationary; never raises. Used on every failure after legs were queued."""
-        report: dict = {"arm": a.arm}
+    def _send_stop(self, a) -> dict:
         try:
             a.stop()
-            report["stop"] = "StopScript sent"
+            return {"arm": a.arm, "stop": "StopScript sent"}
         except Exception as error:  # noqa: BLE001
-            report["stop"] = f"StopScript failed: {error}"
+            return {"arm": a.arm, "stop": f"StopScript failed: {error}"}
+
+    def _halt(self, a, *, recover: bool = True, already_sent: dict | None = None) -> dict:
+        """StopScript this arm (unless ``already_sent``) and wait until it is stationary; never raises. With ``recover`` the
+        stationary arm is also cleared and disabled so the next motion re-enables it (see below)."""
+        report: dict = dict(already_sent) if already_sent else self._send_stop(a)
         report.update(self._wait_stationary(a))
         if self.driver is not None:
             self.driver._stop_requested = False        # driver.stop() latches it; later dashboard retries must not fail on it
         # 2026-12-07 on the rig: after StopScript the controller accepted the next MovL but never executed it (mode 5, no
         # motion for 54 s). The phone-remote code (task_skills/mobile_arm.py _clear_alarm) always follows StopScript with
         # ClearError before moving again; do the same, only once the arm is stationary.
-        if report.get("stationary"):
+        if recover and report.get("stationary"):
             try:
                 from task_skills.chemistry.driver import _reply_status
                 reply = a.rig.dashboard.ClearError()
@@ -421,17 +424,17 @@ class LiveBackend(Backend):
 
     def stop(self) -> dict:
         """StopScript on every enabled arm, then wait until each is stationary; clears the driver's latched stop flag."""
-        report = {}
-        for arm, a in self._arms.items():
-            if getattr(a, "session_open", False):
-                report[arm] = self._halt(a)
+        enabled = {arm: a for arm, a in self._arms.items() if getattr(a, "session_open", False)}
+        sent = {arm: self._send_stop(a) for arm, a in enabled.items()}     # StopScript to every arm first, then settle each
+        report = {arm: self._halt(a, already_sent=sent[arm]) for arm, a in enabled.items()}
         return {"stopped": True, "arms": report}
 
     def close(self) -> None:
         """Shutdown: StopScript both arms, wait stationary, disable each WITHOUT closing the shared driver, close the driver once."""
         enabled = {arm: a for arm, a in self._arms.items() if getattr(a, "session_open", False)}
-        for a in enabled.values():              # first stop BOTH and wait until both are stationary ...
-            self._halt(a)
+        sent = {arm: self._send_stop(a) for arm, a in enabled.items()}
+        for arm, a in enabled.items():          # first stop BOTH and wait until both are stationary ...
+            self._halt(a, recover=False, already_sent=sent[arm])
         for arm, a in enabled.items():          # ... only then disable (brakes must not catch a moving arm)
             try:
                 self.log(f"{arm}: {a.disable()}")

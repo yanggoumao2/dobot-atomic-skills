@@ -201,7 +201,9 @@ class LiveWiring(unittest.TestCase):
         self.log.clear()
         out = self.service.handle("stop", {})
         self.assertTrue(out["ok"])
-        self.assertEqual(self.log, [("StopScript", "right")])
+        self.assertEqual(self.log[0], ("StopScript", "right"))
+        self.assertIn(("disable", "right"), self.log)                            # stopped arm is left disabled at rest ...
+        self.assertNotIn(("StopScript", "left"), self.log)                        # ... and the never-enabled arm is untouched
         self.assertFalse(self.driver._stop_requested)                            # latched flag cleared once the arm is stationary
 
     def test_gripper_reports_blocked_jaws(self):
