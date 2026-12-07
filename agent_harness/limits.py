@@ -16,15 +16,17 @@ class Limits:
     default_speed_percent: int = 10
     max_gripper_speed: int = 10          # Feetech speed argument 1..10 (task_skills GRIPPER_SPEED = 10)
     default_gripper_speed: int = 5
-    max_blend_percent: int = 50          # CP blend between queued waypoints (unverified on hardware: keep low)
+    max_blend_percent: int = 0           # CP blending rounds corners the straight-leg checks do not cover: refused until a corner envelope check exists
     # Size of one command.
     max_waypoints: int = 40
     max_jump_mm: float = 600.0           # straight-line length of a single leg
     max_jump_deg: float = 150.0          # rotation of a single leg
     max_joint_move_deg: float = 200.0    # largest single-joint travel of one move_joints call
-    max_ik_step_joint_deg: float = 15.0  # IK branch-flip detector between samples (run_cartesian_jog: 15)
+    max_ik_step_joint_deg: float = 15.0  # IK branch-flip detector between samples for J1-J3 (run_cartesian_jog: 15)
+    max_ik_step_wrist_deg: float = 5.0   # same for J4-J6: wrist swings near the singularity are the dangerous ones
+    wrist_fine_j5_deg: float = 15.0      # |J5| (mod 180) below this: sample 3x finer
     sample_step_mm: float = 10.0         # straight legs are IK- and collision-checked every this many mm
-    sample_step_deg: float = 10.0
+    sample_step_deg: float = 5.0
     joint_sample_deg: float = 5.0        # joint moves are FK/collision-checked every this many degrees
     # Workspace box of the TCP (Tool0 flange) in EACH ARM'S OWN BASE frame, mm (both arms stand at
     # y ~ 0 of their own base and work toward -y; photo poses are (+-300, -160, 535)).

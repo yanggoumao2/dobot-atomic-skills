@@ -79,7 +79,7 @@ avoid passing arguments. Run folder (client): images, depth `.npy`, masks, `call
 | `world_to_pixel(obs, xyz)` | pixel of a world point |
 | `get_state(arm)` | joints, `tcp_world`, `tcp_base`, gripper `{code, width_mm, open}`, mode, enabled, error |
 | `forward_kinematics(arm, joints)`, `solve_ik(arm, xyz, rpy, seed=None, payload=None)` | IK for a world pose from the current branch; `safe` = limits/collision verdict for that pose |
-| `goto_pose(arm, xyz, rpy, speed=None, payload=None, blend=0)` | straight line (MovL) |
+| `goto_pose(arm, xyz, rpy, speed=None, payload=None, blend=0)` | straight line (MovL); `blend > 0` is refused (`blend_not_allowed`); a declared payload is remembered per arm until its gripper opens |
 | `move_waypoints(arm, [(xyz, rpy), ...], speed=None, payload=None, blend=0)` | queued continuous legs; all validated before the first moves |
 | `move_joints(arm, joints, speed=None, payload=None)` | JointMovJ |
 | `validate_motion(arm, waypoints=None, joints=None, ...)` | dry run, nothing moves |
@@ -97,7 +97,7 @@ Success: `{"ok": True, "error_mm", "state", "samples_checked", "min_table_gap_mm
 `{"ok": False, "refused": True, "reason", "detail", "waypoint_index", "pose_world", "hint"}`. A failure during motion:
 `{"ok": False, "refused": False, "reason": "execution_error" | "stopped" | "not_at_target"}`: read `get_state` before continuing.
 
-Reasons: `stop_file, bad_input, unknown_arm, arm_not_ready, too_fast, too_many_waypoints, jump_too_large, outside_workspace, ik_unreachable,
+Reasons: `stop_file, stopped, blend_not_allowed, bad_input, unknown_arm, arm_not_ready, too_fast, too_many_waypoints, jump_too_large, outside_workspace, ik_unreachable,
 ik_jump, joint_limit, wrist_singularity, below_table_clearance, collision_scene, collision_other_arm, bad_gripper_value, unknown_obs`
 (perception: `perception_unavailable, perception_model_unavailable, perception_error, bad_response`).
 
@@ -107,6 +107,15 @@ IK from the previous sample (controller `InverseSolution` live, `nova2_model` fa
 fold, wrist singularity (J5 within 5 deg of 0/180), and capsule collisions of the arm links, gripper and payload against the table
 (15 mm), the far partition, static furniture, your obstacles (12 mm) and the other arm held at its current pose (30 mm). Limits are in
 `limits.py`; `--limits file.json` overrides them.
+
+## Hardware checks pending (supervised, not testable offline)
+
+* Confirm that StopScript halts a multi-leg MovL queue, and measure the stop latency. The server sends StopScript, waits until each arm
+  leaves RobotMode 7 (bounded 10 s) and reports the result in `halt`; if the queue survives StopScript the arm would restart legs.
+* Measure whether SpeedFactor and SpeedL multiply (effective speed). Until known the arrival timeout assumes effective speed =
+  speed^2/100 percent (0.8 mm/s per percent), so it is generous and cannot fire early; fix the formula in `LiveBackend._timeout_*` once measured.
+* Blending (CP) stays refused; the server sends CP(0) before every move and fails closed if the controller does not acknowledge it.
+* Mode gating: the moving arm must be in RobotMode 5 (4 before its first lazy enable) and the other arm in 4 or 5.
 
 ## What is estimated, not measured
 

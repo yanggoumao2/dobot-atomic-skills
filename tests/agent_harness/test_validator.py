@@ -66,7 +66,7 @@ class RefusalReasons(Base):
             self.assertEqual(self.refusal(self.v.plan_waypoints, "right", bad).reason, "bad_input", bad)
         self.assertEqual(self.refusal(self.v.plan_joints, "right", [1, 2, 3]).reason, "bad_input")
         self.assertEqual(self.refusal(self.v.plan_waypoints, "right", [([-100, -450, 400], DOWN)], speed=0).reason, "bad_input")
-        self.assertEqual(self.refusal(self.v.plan_waypoints, "right", [([-100, -450, 400], DOWN)], speed=5, blend=99).reason, "bad_input")
+        self.assertEqual(self.refusal(self.v.plan_waypoints, "right", [([-100, -450, 400], DOWN)], speed=5, blend=99).reason, "blend_not_allowed")
 
     def test_too_fast(self):
         r = self.refusal(self.v.plan_waypoints, "right", [([-100, -450, 400], DOWN)], speed=31)
@@ -89,7 +89,7 @@ class RefusalReasons(Base):
 
     def test_ik_unreachable(self):
         r = self.refusal(self.v.plan_waypoints, "right", [([-555, -110, 600], DOWN)])
-        self.assertEqual(r.reason, "ik_unreachable")
+        self.assertIn(r.reason, ("ik_unreachable", "ik_jump"))      # the wrist threshold may trip first on the way out
         self.assertTrue(self.v.solve_ik("right", [-555, -110, 600], DOWN)["reachable"] is False)
 
     def test_ik_branch_jump(self):

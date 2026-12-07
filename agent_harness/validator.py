@@ -90,6 +90,13 @@ class Plan:
 class Validator:
     def __init__(self, backend: Backend, calib: Calibration, scene: Scene, limits: Limits, run_root: Path):
         self.backend, self.calib, self.scene, self.limits, self.run_root = backend, calib, scene, limits, Path(run_root)
+        self.held: dict[str, dict] = {}      # last declared payload per arm, until that gripper opens
+
+    def payload_for(self, arm: str, payload: Any) -> dict | None:
+        """None = not given: use the remembered payload; {} / False = explicitly none; dict = declared now."""
+        if payload is None:
+            return self.held.get(arm)
+        return kin.parse_payload(payload) if payload else None
 
     # ------------------------------------------------------------------ cheap global checks
     def stop_file_present(self) -> bool:
@@ -104,6 +111,15 @@ class Validator:
             st = self.backend.read_state(arm)
             if st.get("error"):
                 raise Refused("arm_not_ready", f"{arm}: {st['error']}", hint="Clear the alarm at the pendant.")
+            mode = st.get("mode")
+            if not (mode == 5 or (mode == 4 and not st.get("session_open", True))):
+                raise Refused("arm_not_ready", f"{arm} arm is in RobotMode {mode}; a move needs mode 5 (enabled, idle), or 4 (disabled) before the first enable",
+                              hint="Wait for the running move to finish or clear the controller state at the pendant.")
+            other = "left" if arm == "right" else "right"
+            omode = self.backend.read_state(other).get("mode")
+            if omode not in (4, 5):
+                raise Refused("arm_not_ready", f"the {other} arm is in RobotMode {omode}; the other arm must be idle (mode 4 or 5) for the collision check to hold",
+                              hint="Wait until the other arm is stationary.")
 
     def check_speed(self, speed: Any, blend: Any = 0) -> tuple[int, int]:
         L = self.limits
@@ -121,8 +137,12 @@ class Validator:
             blend = int(blend or 0)
         except (TypeError, ValueError):
             raise Refused("bad_input", "blend must be an integer percent") from None
-        if not 0 <= blend <= L.max_blend_percent:
-            raise Refused("bad_input", f"blend must be in 0..{L.max_blend_percent}")
+        if blend < 0:
+            raise Refused("bad_input", "blend must be >= 0")
+        if blend > L.max_blend_percent:
+            raise Refused("blend_not_allowed", f"blend {blend}% refused: continuous-path blending rounds corners and only straight legs are "
+                          f"collision checked (max_blend_percent = {L.max_blend_percent}); pass blend=0",
+                          hint="Use waypoints without blend; each leg is checked exactly.")
         return int(round(speed)), blend
 
     def _check_box(self, arm: str, tcp_base: np.ndarray, index: int | None, where: dict) -> None:
@@ -163,15 +183,15 @@ class Validator:
 
     def _other_caps(self, arm: str):
         other = "left" if arm == "right" else "right"
-        joints = self.backend.read_state(other)["joints"]
-        return kin.capsules_world(self.calib.T_world_base(other), joints)
+        joints = self.backend.read_state(other)["joints"]       # read fresh on every call
+        return kin.capsules_world(self.calib.T_world_base(other), joints, self.held.get(other))
 
     # ------------------------------------------------------------------ Cartesian waypoints
     def plan_waypoints(self, arm: str, waypoints: Any, speed: Any = None, blend: Any = 0, payload: Any = None) -> Plan:
         L = self.limits
         self.check_ready(arm)
         speed_i, blend_i = self.check_speed(speed, blend)
-        pay = kin.parse_payload(payload) if payload else None
+        pay = self.payload_for(arm, payload)
         if not isinstance(waypoints, (list, tuple)) or not waypoints:
             raise Refused("bad_input", "waypoints must be a non-empty list of (xyz, rpy) pairs")
         if len(waypoints) > L.max_waypoints:
@@ -202,6 +222,8 @@ class Validator:
                 raise Refused("jump_too_large", f"leg {i}: {dist:.0f} mm / {ang:.0f} deg exceeds {L.max_jump_mm:g} mm / {L.max_jump_deg:g} deg",
                               i, wp_world, _HINTS["jump_too_large"])
             n = max(1, math.ceil(dist / L.sample_step_mm), math.ceil(ang / L.sample_step_deg))
+            if abs(math.remainder(seed[4], 180.0)) < L.wrist_fine_j5_deg:
+                n *= 3                          # near the wrist singularity: finer sampling
             joints = seed
             for k in range(1, n + 1):
                 T = F.interpolate_pose(prev, tgt, k / n)
@@ -210,9 +232,11 @@ class Validator:
                     j = self.backend.ik_base(arm, xyz, rpy, joints)
                 except IKError as error:
                     raise Refused("ik_unreachable", f"leg {i} sample {k}/{n}: {error}", i, _pose_dict(*F.matrix_to_pose(T_wb @ T)), _HINTS["ik_unreachable"]) from None
-                step = max(abs(math.remainder(j[m] - joints[m], 360.0)) for m in range(6))
-                if step > L.max_ik_step_joint_deg:
-                    raise Refused("ik_jump", f"leg {i} sample {k}/{n}: joint step {step:.1f} deg > {L.max_ik_step_joint_deg:g}", i,
+                steps = [abs(math.remainder(j[m] - joints[m], 360.0)) for m in range(6)]
+                step = max(steps)
+                if max(steps[:3]) > L.max_ik_step_joint_deg or max(steps[3:]) > L.max_ik_step_wrist_deg:
+                    raise Refused("ik_jump", f"leg {i} sample {k}/{n}: joint steps J1-3 {max(steps[:3]):.1f} deg (max {L.max_ik_step_joint_deg:g}), "
+                                  f"J4-6 {max(steps[3:]):.1f} deg (max {L.max_ik_step_wrist_deg:g})", i,
                                   _pose_dict(*F.matrix_to_pose(T_wb @ T)), _HINTS["ik_jump"])
                 plan.max_joint_step_deg = max(plan.max_joint_step_deg, step)
                 self._check_sample(arm, j, T, pay, other, index=i, stats=stats)
@@ -230,7 +254,7 @@ class Validator:
         L = self.limits
         self.check_ready(arm)
         speed_i, _ = self.check_speed(speed, 0)
-        pay = kin.parse_payload(payload) if payload else None
+        pay = self.payload_for(arm, payload)
         target = _vec(joints, 6, "joints")
         start = [float(v) for v in self.backend.read_state(arm)["joints"]]
         span = max(abs(a - b) for a, b in zip(start, target))
@@ -256,7 +280,7 @@ class Validator:
     # ------------------------------------------------------------------ IK query for the agent
     def solve_ik(self, arm: str, xyz: Any, rpy: Any, seed: Any = None, payload: Any = None) -> dict:
         self.check_ready(arm, motion=False)
-        pay = kin.parse_payload(payload) if payload else None
+        pay = self.payload_for(arm, payload)
         xyz, rpy = _vec(xyz, 3, "xyz"), _vec(rpy, 3, "rpy")
         T_wb = self.calib.T_world_base(arm)
         T = F.invert(T_wb) @ F.pose_to_matrix(xyz, rpy)
