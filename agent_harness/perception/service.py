@@ -7,7 +7,11 @@ Contract (see agent_harness/PERCEPTION_API.md):
   POST /molmo/point  {image_png_b64, prompt}              -> {points:[[u,v],...], raw_text}
   GET  /health
 
-Listens on 127.0.0.1 only. Run with the agent-perception venv, see README.md.
+Listens on 127.0.0.1 only. Two processes, one per venv (Molmo2 needs transformers 4.57.1,
+SAM3 needs transformers 5.x):
+  role "main"  (port 18800, agent-perception-venv): Molmo2 in-process, proxies /sam3/* to the worker
+  role "sam3"  (port 18801, agent-perception-sam3-venv): SAM3 worker
+Use run_perception.sh to start/stop both. See README.md.
 """
 from __future__ import annotations
 
@@ -34,6 +38,8 @@ MOLMO_PATH = os.environ.get("MOLMO_PATH", os.path.join(MODELS_DIR, "Molmo2-8B"))
 DTYPE_NAME = os.environ.get("PERCEPTION_DTYPE", "bfloat16")
 MOLMO_MAX_NEW_TOKENS = int(os.environ.get("MOLMO_MAX_NEW_TOKENS", "256"))
 
+ROLE = "main"
+SAM3_WORKER_URL = os.environ.get("SAM3_WORKER_URL", "http://127.0.0.1:18801")
 app = FastAPI(title="agent perception service")
 _lock = threading.Lock()  # one GPU job at a time
 _state = {"sam3": None, "molmo": None, "errors": {}}
@@ -207,8 +213,25 @@ def _mask_payload(results):
     return {"masks": out}
 
 
+def _proxy(path: str, body: dict):
+    import json
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(SAM3_WORKER_URL + path, json.dumps(body).encode(),
+                                 {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        raise HTTPException(e.code, e.read().decode(errors="replace"))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(503, f"SAM3 worker unreachable at {SAM3_WORKER_URL}: {e!r}")
+
+
 @app.post("/sam3/text")
 def sam3_text(req: TextReq):
+    if ROLE == "main":
+        return _proxy("/sam3/text", req.dict())
     img = decode_image(req.image_png_b64)
     with _lock:
         return _mask_payload(get_sam3().text(img, req.prompt, req.threshold or 0.5))
@@ -218,6 +241,8 @@ def sam3_text(req: TextReq):
 def sam3_points(req: PointsReq):
     if len(req.points) != len(req.labels) or not req.points:
         raise HTTPException(400, "points and labels must be non-empty and equal length")
+    if ROLE == "main":
+        return _proxy("/sam3/points", req.dict())
     img = decode_image(req.image_png_b64)
     with _lock:
         return _mask_payload(get_sam3().points(img, req.points, req.labels))
@@ -225,6 +250,8 @@ def sam3_points(req: PointsReq):
 
 @app.post("/molmo/point")
 def molmo_point(req: MolmoReq):
+    if ROLE != "main":
+        raise HTTPException(404, "Molmo is served by the main process (port 18800)")
     img = decode_image(req.image_png_b64)
     with _lock:
         pts, raw = get_molmo().point(img, req.prompt)
@@ -238,7 +265,16 @@ def health():
         free, total = torch.cuda.mem_get_info(i)
         gpus.append({"index": i, "used_mb": (total - free) // 2**20, "total_mb": total // 2**20})
     mine = {i: torch.cuda.memory_allocated(i) // 2**20 for i in range(torch.cuda.device_count())}
+    worker = None
+    if ROLE == "main":
+        import json
+        import urllib.request
+        try:
+            worker = json.load(urllib.request.urlopen(SAM3_WORKER_URL + "/health", timeout=5))
+        except Exception as e:  # noqa: BLE001
+            worker = {"error": repr(e)}
     return {
+        "role": ROLE, "sam3_worker": worker,
         "sam3_loaded": _state["sam3"] is not None,
         "molmo_loaded": _state["molmo"] is not None,
         "sam3_path": SAM3_PATH, "molmo_path": MOLMO_PATH,
@@ -251,17 +287,23 @@ def health():
 
 
 def main():
+    global ROLE
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, default=18800)
-    ap.add_argument("--preload", choices=["none", "all", "molmo", "sam3"], default="all",
-                    help="load models at start (default) or lazily on first call (none)")
+    ap.add_argument("--role", choices=["main", "sam3"], default="main")
+    ap.add_argument("--port", type=int, default=None, help="default 18800 (main) / 18801 (sam3)")
+    ap.add_argument("--preload", choices=["none", "all"], default="all",
+                    help="load this process's model at start (default) or on first call")
     a = ap.parse_args()
-    if a.preload in ("all", "sam3") and os.path.isdir(SAM3_PATH):
-        t = time.time(); get_sam3(); print(f"SAM3 loaded in {time.time()-t:.1f}s", flush=True)
-    if a.preload in ("all", "molmo") and os.path.isdir(MOLMO_PATH):
-        t = time.time(); get_molmo(); print(f"Molmo2 loaded in {time.time()-t:.1f}s", flush=True)
+    ROLE = a.role
+    port = a.port or (18800 if ROLE == "main" else 18801)
+    if a.preload == "all":
+        t = time.time()
+        if ROLE == "sam3" and os.path.isdir(SAM3_PATH):
+            get_sam3(); print(f"SAM3 loaded in {time.time()-t:.1f}s", flush=True)
+        if ROLE == "main" and os.path.isdir(MOLMO_PATH):
+            get_molmo(); print(f"Molmo2 loaded in {time.time()-t:.1f}s", flush=True)
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=a.port, log_level="info")
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
 
 
 if __name__ == "__main__":

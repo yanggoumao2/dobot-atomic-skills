@@ -97,6 +97,7 @@ def main() -> int:
     p.add_argument("--url", default="http://127.0.0.1:18790")
     p.add_argument("--stop-file", required=True, help="the server's STOP file (run root / STOP)")
     p.add_argument("--out", default="hwcheck.json")
+    p.add_argument("--min-start-z", type=float, default=MIN_START_Z, help="refuse to move below this start height (fake arms start lower)")
     a = p.parse_args()
     sdk.connect(a.url)
     stop_file = Path(a.stop_file)
@@ -109,8 +110,8 @@ def main() -> int:
             start = _xyz(st)
             rpy = st["tcp_world"]["rpy"]
             print(f"{arm}: start {start.round(1).tolist()} rpy {rpy} mode {st.get('mode')}")
-            if start[2] < MIN_START_Z:
-                raise SystemExit(f"{arm} start Z {start[2]:.0f} < {MIN_START_Z}: not at the photo pose, not moving")
+            if start[2] < a.min_start_z:
+                raise SystemExit(f"{arm} start Z {start[2]:.0f} < {a.min_start_z}: not at the photo pose, not moving")
             for wp in ([start + [0, 0, -DROP]], [start + [SIDE, 0, -DROP]], [start + [SIDE, 0, 0]]):
                 v = sdk.validate_motion(arm, waypoints=[(w.tolist(), rpy) for w in wp], speed=30)
                 if not v.get("ok"):
