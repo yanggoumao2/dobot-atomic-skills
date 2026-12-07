@@ -25,6 +25,13 @@ class _Dashboard:
         self.log.append(("CP", v))
         return self.cp_reply
 
+    def ClearError(self):
+        self.log.append(("ClearError",))
+        return "0,{},ClearError();"
+
+    def close(self):
+        self.log.append(("dashboard_close",))
+
 
 class _Driver:
     """One driver shared by both mock arms, like the real LiveDriver."""
@@ -33,7 +40,16 @@ class _Driver:
         self.log = log
         self._stop_requested = False
         self.arms = {}
+        self.rigs = {}
         self.closes = 0
+
+    def _rig(self, arm, profile, with_motion=True):
+        """Reopen the arm's connections (LiveDriver._rig reopens whatever is None)."""
+        rig = self.rigs[arm]
+        if rig.dashboard is None:
+            rig.dashboard = _Dashboard(self.log)
+        self.log.append(("connect", arm))
+        return rig
 
     def _configure_speed(self, rig, speed, linear):
         self.log.append(("speed", speed, "linear" if linear else "joint"))
@@ -62,7 +78,10 @@ class MockArm:
         self.arm, self.log, self.session_open = arm, log, False
         self.joints = [float(v) for v in physical_nova_home_degrees(arm)]
         self.driver = driver or _Driver(log)
-        self.rig = type("Rig", (), {"dashboard": _Dashboard(log), "arm_obj": self, "arm": arm})()
+        self.rig = type("Rig", (), {"dashboard": _Dashboard(log), "arm_obj": self, "arm": arm, "motion": None, "feedback": None,
+                                    "configured": False})()
+        if hasattr(self.driver, "rigs"):
+            self.driver.rigs[arm] = self.rig
         self.profile = {}
         self.queue = []
         self.mode, self.grip = mode, 255
@@ -73,7 +92,9 @@ class MockArm:
         self.disable_error = None
 
     def open_session(self, home=True):
-        self.log.append(("open_session", self.arm, home))
+        self.log.append(("open_session", self.arm, home, self.rig.configured))
+        self.rig.configured = True
+        self.stopped = False
         self.session_open = True
         self.mode = 5
 

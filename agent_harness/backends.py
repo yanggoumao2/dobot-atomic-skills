@@ -332,16 +332,42 @@ class LiveBackend(Backend):
             except Exception as error:  # noqa: BLE001
                 report["clear_error"] = f"failed: {error}"
             # ClearError alone was not enough on the rig (second run, same day): the next MovL was echoed but still not executed.
-            # What did work was a fresh DisableRobot/EnableRobot (server restart). So leave the stopped arm disabled at rest
-            # (brakes on a stationary arm, the jaws keep their grip) and let the next motion re-enable it lazily.
+            # A server restart (new connections, fresh EnableRobot) did work. So: disable the stationary arm (brakes on, the
+            # jaws keep their grip), drop its dashboard/motion/feedback connections, and let the next motion open a new
+            # session (connect -> EnableRobot -> speed -> Tool/User), exactly what a restart does for this one arm.
+            # (Third run showed why a plain disable/enable was not enough: the driver only sends EnableRobot while
+            # rig.configured is False, so the re-enable never reached the controller.)
             try:
                 report["disable"] = a.disable()
-                a.session_open = False
-                report["re_enable"] = "on the next motion"
             except Exception as error:  # noqa: BLE001
                 report["disable"] = f"failed: {error}"
+            report["reconnect"] = self._reconnect(a)
+            report["re_enable"] = "new session on the next motion"
         self.log(f"halted {a.arm}: {report}")
         return report
+
+    def _reconnect(self, a) -> str:
+        """Close this arm's controller connections (not the gripper serial port) and mark the session closed, so the next
+        motion reconnects and runs the full enable sequence. Never raises."""
+        rig = a.rig
+        notes = []
+        for attr in ("motion", "feedback", "dashboard"):
+            conn = getattr(rig, attr, None)
+            if conn is None:
+                continue
+            try:
+                conn.close()
+            except Exception as error:  # noqa: BLE001
+                notes.append(f"{attr} close: {error}")
+            setattr(rig, attr, None)
+        rig.configured = False                    # otherwise the driver would skip EnableRobot on the new session
+        a.session_open = False
+        if self.driver is not None and hasattr(self.driver, "_rig"):
+            try:
+                self.driver._rig(a.arm, self.profile, with_motion=True)    # reopen now so a dead controller shows up here
+            except Exception as error:  # noqa: BLE001
+                notes.append(f"reopen: {error} (will retry on the next motion)")
+        return "reconnected" + (f" ({'; '.join(notes)})" if notes else "")
 
     def _clear_cp(self, a) -> None:
         """CP(0) before every motion, checked (fail closed): a CP left by a demo script (run_beaker_lift uses CP 80) must not persist."""
@@ -425,8 +451,17 @@ class LiveBackend(Backend):
     def stop(self) -> dict:
         """StopScript on every enabled arm, then wait until each is stationary; clears the driver's latched stop flag."""
         enabled = {arm: a for arm, a in self._arms.items() if getattr(a, "session_open", False)}
-        sent = {arm: self._send_stop(a) for arm, a in enabled.items()}     # StopScript to every arm first, then settle each
-        report = {arm: self._halt(a, already_sent=sent[arm]) for arm, a in enabled.items()}
+        sent = {arm: self._send_stop(a) for arm, a in enabled.items()}     # StopScript to every arm first, without the lock
+        report = {}
+        # Recovery closes and reopens connections, so it must not run under a motion thread that is still using them.
+        # The caller bumped the stop sequence first, so a running motion aborts, recovers its own arm under the lock and
+        # releases it; only arms nobody recovered yet are settled and reconnected here.
+        with self._lock:
+            for arm, a in enabled.items():
+                if getattr(a, "session_open", False):
+                    report[arm] = self._halt(a, already_sent=sent[arm])
+                else:
+                    report[arm] = {**sent[arm], "recovered": "by the interrupted motion (disabled, reconnected)"}
         return {"stopped": True, "arms": report}
 
     def close(self) -> None:

@@ -118,6 +118,47 @@ class StopRace(unittest.TestCase):
         self.assertFalse(service._should_stop(service.stop_seq))
 
 
+class StopRecovery(unittest.TestCase):
+    """2026-12-07 rig finding: after StopScript the same connection no longer drives the arm. A stop must leave the arm
+    disabled, its connections reopened and rig.configured reset, so the next motion runs the full enable sequence."""
+
+    def test_after_a_stop_the_next_motion_opens_a_new_session_and_moves(self):
+        log, driver, backend, service, tmp = live_service()
+        self.assertTrue(service.handle("goto_pose", {"arm": "right", "xyz": [-100, -450, 400], "rpy": DOWN})["ok"])
+        log.clear()
+        out = service.handle("stop", {})
+        rep = out["arms"]["right"]
+        self.assertTrue(rep["stationary"])
+        self.assertTrue(rep["reconnect"].startswith("reconnected"))
+        kinds = [e[0] for e in log]
+        self.assertLess(kinds.index("StopScript"), kinds.index("disable"))      # stopped, then disabled at rest ...
+        self.assertLess(kinds.index("disable"), kinds.index("dashboard_close"))  # ... then the old connection dropped ...
+        self.assertLess(kinds.index("dashboard_close"), kinds.index("connect"))  # ... and a new one opened
+        arm = backend._arms["right"]
+        self.assertFalse(arm.session_open)
+        self.assertFalse(arm.rig.configured)                                    # so EnableRobot is sent again
+        log.clear()
+        self.assertTrue(service.handle("goto_pose", {"arm": "right", "xyz": [-120, -450, 400], "rpy": DOWN})["ok"])
+        self.assertIn(("open_session", "right", False, False), log)               # a fresh, unconfigured session
+        self.assertIn("MovL", [e[0] for e in log])
+        tmp.cleanup()
+
+    def test_stop_does_not_reconnect_under_a_running_motion(self):
+        log, driver, backend, service, tmp = live_service()
+        service.handle("goto_pose", {"arm": "right", "xyz": [-100, -450, 400], "rpy": DOWN})
+        backend._lock.acquire()                     # a motion thread holds the backend lock
+        done = []
+        t = threading.Thread(target=lambda: done.append(backend.stop()))
+        t.start()
+        time.sleep(0.2)
+        self.assertIn(("StopScript", "right"), log)                              # the stop itself is sent at once ...
+        self.assertNotIn(("dashboard_close",), log)                              # ... but no reconnect while the lock is held
+        backend._lock.release()
+        t.join(5)
+        self.assertIn(("dashboard_close",), log)
+        tmp.cleanup()
+
+
 class ModeGating(unittest.TestCase):
     def test_moving_arm_must_be_idle_enabled(self):
         log, driver, backend, service, tmp = live_service()
