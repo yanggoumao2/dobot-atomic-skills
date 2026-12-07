@@ -327,22 +327,22 @@ def solve_ik(arm: str, xyz: Sequence[float], rpy: Sequence[float], seed: Sequenc
 def goto_pose(arm: str, xyz: Sequence[float], rpy: Sequence[float], speed: float | None = None, payload: dict | None = None, blend: int = 0) -> dict:
     """Straight-line (MovL) move of the flange to a WORLD pose. ``speed`` = controller speed percent (default 10, server cap 30).
     ``payload`` = {"start_mm", "end_mm", "radius_mm"}: a held object along tool Z from the flange, included in the collision checks.
-    The whole straight path is IK/limit/collision checked before the arm moves. Returns {"ok", "error_mm", "state", ...} or a refusal."""
+    The whole straight path is IK/limit/collision checked before the arm moves. A declared payload is remembered for that arm until its gripper opens (pass ``payload={}`` to clear it); the other arm's checks include it. Returns {"ok", "error_mm", "state", ...} or a refusal."""
     return _c().call("goto_pose", {"arm": arm, "xyz": list(map(float, xyz)), "rpy": list(map(float, rpy)), "speed": speed, "payload": payload,
-                                   "blend": blend}, timeout=600)
+                                   "blend": blend}, timeout=1800)
 
 
 def move_waypoints(arm: str, waypoints: Sequence[tuple[Sequence[float], Sequence[float]]], speed: float | None = None,
                    payload: dict | None = None, blend: int = 0) -> dict:
     """Queued continuous move through WORLD (xyz, rpy) waypoints. All legs are validated first; nothing moves if any leg is refused
-    (``waypoint_index`` says which). ``blend`` 0..50 sets the controller's continuous-path ratio (default 0: queued, no blending)."""
+    (``waypoint_index`` says which). Legs are queued and each is checked as an exact straight line. ``blend`` > 0 is refused (``blend_not_allowed``): blending rounds corners the checks do not cover."""
     return _c().call("move_waypoints", {"arm": arm, "waypoints": [[list(map(float, a)), list(map(float, b))] for a, b in waypoints],
-                                        "speed": speed, "payload": payload, "blend": blend}, timeout=900)
+                                        "speed": speed, "payload": payload, "blend": blend}, timeout=1800)
 
 
 def move_joints(arm: str, joints: Sequence[float], speed: float | None = None, payload: dict | None = None) -> dict:
     """Joint-interpolated move (JointMovJ) to ``joints`` (deg). The joint-space path is sampled and checked like a Cartesian one."""
-    return _c().call("move_joints", {"arm": arm, "joints": list(map(float, joints)), "speed": speed, "payload": payload}, timeout=600)
+    return _c().call("move_joints", {"arm": arm, "joints": list(map(float, joints)), "speed": speed, "payload": payload}, timeout=1800)
 
 
 def validate_motion(arm: str, waypoints=None, joints=None, speed: float | None = None, payload: dict | None = None) -> dict:

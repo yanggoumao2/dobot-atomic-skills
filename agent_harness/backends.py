@@ -104,7 +104,9 @@ class FakeBackend(Backend):
     def gripper_code(self, arm: str) -> int:
         return self.code[arm]
 
-    def set_gripper(self, arm: str, code: int, speed: int) -> dict:
+    def set_gripper(self, arm: str, code: int, speed: int, should_stop: Callable[[], bool] = lambda: False) -> dict:
+        if should_stop():
+            raise MotionAborted("stop requested")
         start = self.code[arm]
         self.code[arm] = int(code)
         self.history.append({"arm": arm, "kind": "gripper", "code": int(code), "speed": speed})
@@ -249,7 +251,7 @@ class LiveBackend(Backend):
         mode = st.get("mode")
         return {"joints": [float(v) for v in st["joints"]], "pose": [float(v) for v in st["pose"]], "mode": mode,
                 "enabled": mode in (5, 7), "error": "controller alarm (RobotMode 9)" if mode == 9 else None,
-                "source": st.get("source")}
+                "source": st.get("source"), "session_open": bool(getattr(self._arms[arm], "session_open", False))}
 
     def fk_base(self, arm, joints):
         try:
@@ -267,6 +269,10 @@ class LiveBackend(Backend):
             raise IKError(f"controller InverseSolution failed: {error}") from None
 
     # ------------------------------------------------------------------ motion
+    GRIPPER_POLL_S = 0.2
+    STATIONARY_TIMEOUT_S = 10.0
+    STATIONARY_POLL_S = 0.05
+
     def _wait(self, a, xyz, rpy, joints, should_stop, timeout):
         from task_skills.run_cartesian_jog import JogStopped
         try:
@@ -274,15 +280,63 @@ class LiveBackend(Backend):
         except JogStopped as error:
             raise MotionAborted(str(error)) from None
 
-    def run_cartesian(self, arm, legs, speed, blend, should_stop) -> dict:
+    @staticmethod
+    def _timeout_cartesian(dist_mm: float, speed: int) -> float:
+        # Hardware check pending: whether SpeedFactor and SpeedL multiply is not measured. Assume the worse case,
+        # effective speed = speed^2/100 percent (0.8 mm/s per percent), so the arrival timeout cannot fire early.
+        rate = max(0.2, 0.8 * speed * speed / 100.0)
+        return min(1500.0, max(30.0, dist_mm / rate + 30.0))
+
+    @staticmethod
+    def _timeout_joint(span_deg: float, speed: int) -> float:
+        rate = max(0.2, 0.5 * speed * speed / 100.0)
+        return min(1500.0, max(30.0, span_deg / rate + 30.0))
+
+    def _wait_stationary(self, a, timeout: float | None = None) -> dict:
+        """Poll until the arm is out of RobotMode 7 (running) on two consecutive reads, bounded."""
+        deadline = time.time() + (self.STATIONARY_TIMEOUT_S if timeout is None else timeout)
+        calm, mode = 0, None
+        while time.time() < deadline:
+            try:
+                mode = a.read()["mode"]
+            except Exception:  # noqa: BLE001
+                mode = None
+            calm = calm + 1 if mode is not None and mode != 7 else 0
+            if calm >= 2:
+                return {"stationary": True, "mode": mode}
+            time.sleep(self.STATIONARY_POLL_S)
+        return {"stationary": False, "mode": mode}
+
+    def _halt(self, a) -> dict:
+        """StopScript this arm and wait until it is stationary; never raises. Used on every failure after legs were queued."""
+        report: dict = {"arm": a.arm}
+        try:
+            a.stop()
+            report["stop"] = "StopScript sent"
+        except Exception as error:  # noqa: BLE001
+            report["stop"] = f"StopScript failed: {error}"
+        report.update(self._wait_stationary(a))
+        if self.driver is not None:
+            self.driver._stop_requested = False        # driver.stop() latches it; later dashboard retries must not fail on it
+        self.log(f"halted {a.arm}: {report}")
+        return report
+
+    def _clear_cp(self, a) -> None:
+        """CP(0) before every motion, checked (fail closed): a CP left by a demo script (run_beaker_lift uses CP 80) must not persist."""
         from task_skills.chemistry.driver import _reply_status
+        reply = a.rig.dashboard.CP(0)
+        if _reply_status(reply) != 0:
+            raise RuntimeError(f"CP(0) not acknowledged by {a.arm} (reply {reply!r}); refusing to move with an unknown blend setting")
+
+    def run_cartesian(self, arm, legs, speed, blend, should_stop) -> dict:
+        if blend:
+            raise RuntimeError("blending is disabled (corner envelope is not checked)")
         with self._lock:
             a = self._session(arm)
-            a.driver._configure_speed(a.rig, int(speed), linear=True)
-            a.speed = int(speed)
-            if blend and _reply_status(a.rig.dashboard.CP(int(blend))) != 0:
-                raise RuntimeError("CP blend not acknowledged by the controller")
             try:
+                self._clear_cp(a)
+                a.driver._configure_speed(a.rig, int(speed), linear=True)
+                a.speed = int(speed)
                 prev = np.array(a.read()["pose"][:3])
                 total = 0.0
                 for leg in legs:
@@ -292,25 +346,31 @@ class LiveBackend(Backend):
                     total += float(np.linalg.norm(np.array(leg["xyz"]) - prev))
                     prev = np.array(leg["xyz"])
                 last = legs[-1]
-                timeout = min(300.0, max(30.0, total / (0.8 * speed) + 20.0))
-                self._wait(a, last["xyz"], last["rpy"], last["joints"], should_stop, timeout)
-            finally:
-                if blend:
-                    _reply_status(a.rig.dashboard.CP(0))
-            st = a.settle()
+                self._wait(a, last["xyz"], last["rpy"], last["joints"], should_stop, self._timeout_cartesian(total, int(speed)))
+                st = a.settle()
+            except BaseException as error:
+                error.halt_report = self._halt(a)       # legs 0..k-1 may already be queued: stop them before the lock is released
+                raise
         return {"state": {"joints": st["joints"], "pose": st["pose"], "mode": st["mode"]}}
 
     def run_joints(self, arm, joints, speed, should_stop) -> dict:
         with self._lock:
             a = self._session(arm)
-            a.driver._configure_speed(a.rig, int(speed), linear=False)
-            a.speed = int(speed)
-            xyz, rpy = self.fk_base(arm, joints)
-            a.move_joint(xyz, rpy, [float(v) for v in joints])
-            here = np.array(a.read()["joints"])
-            span = float(np.max(np.abs(np.array(joints) - here)))
-            self._wait(a, xyz, rpy, joints, should_stop, min(300.0, max(30.0, span / (0.5 * speed) + 20.0)))
-            st = a.settle()
+            try:
+                self._clear_cp(a)
+                a.driver._configure_speed(a.rig, int(speed), linear=False)
+                a.speed = int(speed)
+                xyz, rpy = self.fk_base(arm, joints)
+                here = np.array(a.read()["joints"])
+                span = float(np.max(np.abs(np.array(joints) - here)))
+                if should_stop():
+                    raise MotionAborted("stop requested")
+                a.move_joint(xyz, rpy, [float(v) for v in joints])
+                self._wait(a, xyz, rpy, joints, should_stop, self._timeout_joint(span, int(speed)))
+                st = a.settle()
+            except BaseException as error:
+                error.halt_report = self._halt(a)
+                raise
         return {"state": {"joints": st["joints"], "pose": st["pose"], "mode": st["mode"]}}
 
     # ------------------------------------------------------------------ gripper
@@ -318,31 +378,46 @@ class LiveBackend(Backend):
         with self._lock:
             return int(self._arms[arm].gripper_position())
 
-    def set_gripper(self, arm: str, code: int, speed: int) -> dict:
+    def set_gripper(self, arm: str, code: int, speed: int, should_stop: Callable[[], bool] = lambda: False) -> dict:
+        """Command the jaws and poll until stable; the poll yields to ``should_stop`` (stop() / STOP file)."""
         with self._lock:
             a = self._arms[arm]
-            before = a.gripper_position()
+            start = int(a.gripper_position())
             a.driver._gripper_move(a.rig, a.profile, int(code), int(speed))
-            out = a.driver._wait_for_gripper(a.rig, a.profile, before, int(code))
-        return {"start": out["start"], "target": out["target"], "final": out["final"]}
+            deadline, previous, stable, last = time.time() + 20.0, None, 0, start
+            while time.time() < deadline:
+                if should_stop():
+                    try:
+                        a.driver._gripper_move(a.rig, a.profile, int(a.gripper_position()), int(speed))   # hold where it is
+                    finally:
+                        pass
+                    raise MotionAborted("stop requested during the gripper move")
+                last = int(a.gripper_position())
+                stable = stable + 1 if previous is not None and abs(last - previous) <= 3 else 0
+                if (abs(last - start) >= 10 or abs(last - code) <= 3) and stable >= 5:
+                    return {"start": start, "target": int(code), "final": last}
+                previous = last
+                time.sleep(self.GRIPPER_POLL_S)
+            raise RuntimeError(f"gripper on {arm} did not reach {code} and stabilise; last {last}")
 
     def stop(self) -> dict:
+        """StopScript on every enabled arm, then wait until each is stationary; clears the driver's latched stop flag."""
         report = {}
         for arm, a in self._arms.items():
             if getattr(a, "session_open", False):
-                try:
-                    a.stop()
-                    report[arm] = "StopScript sent"
-                except Exception as error:  # noqa: BLE001
-                    report[arm] = f"stop failed: {error}"
+                report[arm] = self._halt(a)
         return {"stopped": True, "arms": report}
 
     def close(self) -> None:
-        for arm, a in self._arms.items():
+        """Shutdown: StopScript both arms, wait stationary, disable each WITHOUT closing the shared driver, close the driver once."""
+        enabled = {arm: a for arm, a in self._arms.items() if getattr(a, "session_open", False)}
+        for a in enabled.values():              # first stop BOTH and wait until both are stationary ...
+            self._halt(a)
+        for arm, a in enabled.items():          # ... only then disable (brakes must not catch a moving arm)
             try:
-                a.close()       # disables if enabled; releases the lease when the driver closes
+                self.log(f"{arm}: {a.disable()}")
             except Exception as error:  # noqa: BLE001
-                self.log(f"{arm}: close error {error}")
+                self.log(f"{arm}: DISABLE FAILED, disable it at the pendant: {error}")
         for cam in self._wrist_cams.values():
             try:
                 cam.close()

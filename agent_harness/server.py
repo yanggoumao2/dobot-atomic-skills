@@ -75,7 +75,9 @@ class HarnessService:
         self.validator = Validator(backend, calib, self.scene, limits, self.run_root)
         self.hw_lock = threading.RLock()
         self.log_lock = threading.Lock()
-        self.stop_flag = threading.Event()
+        self.stop_seq = 0                    # bumped by every stop(); requests that arrived before the latest stop never move
+        self.stop_lock = threading.Lock()
+        self._tl = threading.local()
         self.obs: dict[str, dict] = {}
         self.counter = 0
         self.t0 = time.time()
@@ -83,6 +85,7 @@ class HarnessService:
     # ------------------------------------------------------------------ dispatch + logging
     def handle(self, name: str, params: dict) -> dict:
         t = time.time()
+        self._tl.seq = self.stop_seq         # stop generation at the moment this request arrived
         try:
             fn = getattr(self, f"api_{name}", None)
             if fn is None:
@@ -237,8 +240,15 @@ class HarnessService:
         return {"ok": True, "obstacles": listing}
 
     # ------------------------------------------------------------------ motion
-    def _should_stop(self) -> bool:
-        return self.stop_flag.is_set() or self.validator.stop_file_present()
+    def _should_stop(self, seq0: int) -> bool:
+        return self.stop_seq != seq0 or self.validator.stop_file_present()
+
+    def _stale(self) -> dict | None:
+        """A request that arrived before the latest stop() must not move anything, however long it queued behind hw_lock."""
+        if self.stop_seq != getattr(self._tl, "seq", self.stop_seq):
+            return {"ok": False, "refused": True, "reason": "stopped", "detail": "stop() was called after this request arrived; it was not executed",
+                    "hint": "Re-read get_state() and send the command again if you still want it."}
+        return None
 
     def _finish(self, arm: str, plan: Plan, res: dict, target_world: dict) -> dict:
         st = self._state_brief(arm)
@@ -252,30 +262,41 @@ class HarnessService:
                 "path_length_mm": round(plan.length_mm, 1), "max_ik_joint_step_deg": round(plan.max_joint_step_deg, 2),
                 "min_table_gap_mm": None if plan.min_table_gap_mm is None else round(plan.min_table_gap_mm, 1)}
 
-    def _execute(self, arm: str, make_plan: Callable[[], Plan], run: Callable[[Plan], dict]) -> dict:
+    def _execute(self, arm: str, make_plan: Callable[[], Plan], run: Callable[[Plan], dict], payload: Any = None) -> dict:
         with self.hw_lock:
-            self.stop_flag.clear()
+            stale = self._stale()
+            if stale:
+                return stale
+            seq0 = self.stop_seq
             plan = make_plan()
             try:
-                res = run(plan)
+                res = run(plan, lambda: self._should_stop(seq0))
             except MotionAborted as error:
-                return {"ok": False, "refused": False, "reason": "stopped", "detail": str(error), "arm": arm, "state": self._state_brief(arm)}
+                return {"ok": False, "refused": False, "reason": "stopped", "detail": str(error), "arm": arm, "state": self._state_brief(arm),
+                        "halt": getattr(error, "halt_report", None)}
             except Exception as error:  # noqa: BLE001
                 self.log(f"[{arm}] execution error: {error}")
                 return {"ok": False, "refused": False, "reason": "execution_error", "detail": f"{type(error).__name__}: {error}",
-                        "arm": arm, "hint": "Motion may have been interrupted: read get_state() before continuing."}
-            return self._finish(arm, plan, res, plan.legs[-1]["world"])
+                        "arm": arm, "halt": getattr(error, "halt_report", None),
+                        "hint": "Motion may have been interrupted (the arm was stopped): read get_state() before continuing."}
+            out = self._finish(arm, plan, res, plan.legs[-1]["world"])
+            if payload is not None:                      # remember a declared payload until this gripper opens; {} clears it
+                if payload:
+                    self.validator.held[arm] = kin.parse_payload(payload)
+                else:
+                    self.validator.held.pop(arm, None)
+            return out
 
     def api_goto_pose(self, arm: str, xyz: list, rpy: list, speed: float | None = None, payload: dict | None = None, blend: int = 0) -> dict:
         return self.api_move_waypoints(arm, [[xyz, rpy]], speed, payload, blend)
 
     def api_move_waypoints(self, arm: str, waypoints: list, speed: float | None = None, payload: dict | None = None, blend: int = 0) -> dict:
         return self._execute(arm, lambda: self.validator.plan_waypoints(arm, waypoints, speed, blend, payload),
-                             lambda p: self.backend.run_cartesian(arm, p.legs, p.speed, p.blend, self._should_stop))
+                             lambda p, stop: self.backend.run_cartesian(arm, p.legs, p.speed, p.blend, stop), payload)
 
     def api_move_joints(self, arm: str, joints: list, speed: float | None = None, payload: dict | None = None) -> dict:
         return self._execute(arm, lambda: self.validator.plan_joints(arm, joints, speed, payload),
-                             lambda p: self.backend.run_joints(arm, p.legs[0]["joints"], p.speed, self._should_stop))
+                             lambda p, stop: self.backend.run_joints(arm, p.legs[0]["joints"], p.speed, stop), payload)
 
     def api_validate(self, arm: str, waypoints: list | None = None, joints: list | None = None, speed: float | None = None,
                      payload: dict | None = None) -> dict:
@@ -297,8 +318,20 @@ class HarnessService:
         if speed > self.limits.max_gripper_speed:
             raise Refused("too_fast", f"gripper speed {speed:g} exceeds the cap {self.limits.max_gripper_speed}")
         with self.hw_lock:
-            out = self.backend.set_gripper(arm, int(code), int(speed))
+            stale = self._stale()
+            if stale:
+                return stale
+            seq0 = self.stop_seq
+            try:
+                out = self.backend.set_gripper(arm, int(code), int(speed), lambda: self._should_stop(seq0))
+            except MotionAborted as error:
+                return {"ok": False, "refused": False, "reason": "stopped", "detail": str(error), "arm": arm}
+            except Exception as error:  # noqa: BLE001
+                self.log(f"[{arm}] gripper error: {error}")
+                return {"ok": False, "refused": False, "reason": "execution_error", "detail": f"{type(error).__name__}: {error}", "arm": arm}
         final = int(out["final"])
+        if int(code) >= GRIP_OPEN - 5 and final >= GRIP_OPEN - 5:
+            self.validator.held.pop(arm, None)           # jaws open: whatever was held is released
         return {"ok": True, "refused": False, "arm": arm, "start_code": out["start"], "target_code": out["target"], "final_code": final,
                 "final_width_mm": round(final * MM_PER_CODE, 1), "blocked_short_of_target": max(0, final - int(code)),
                 "note": "Feedback only: a jaw stopping short of the target suggests something is between the pads; it does not prove a grasp."}
@@ -318,13 +351,14 @@ class HarnessService:
         return self._gripper(arm, int(code), speed)
 
     def api_stop(self, latch: bool = False) -> dict:
-        self.stop_flag.set()
-        out = self.backend.stop()          # not under hw_lock: must interrupt a motion in progress
+        with self.stop_lock:
+            self.stop_seq += 1                 # every request that arrived before this point is now void
+        out = self.backend.stop()              # not under hw_lock: interrupts a motion in progress, returns once the arms are stationary
         if latch:
             (self.run_root).mkdir(parents=True, exist_ok=True)
             (self.run_root / self.limits.stop_file).write_text(f"latched by stop(latch=True) at {time.ctime()}\n")
             out["latched_stop_file"] = str(self.run_root / self.limits.stop_file)
-        return {"ok": True, **out}
+        return {"ok": True, "stop_seq": self.stop_seq, **out}
 
 
 # ================================================================================================ HTTP
@@ -403,6 +437,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--fake-images", default=None, help="folder with top/left_wrist/right_wrist/front .png for the fake backend")
     p.add_argument("--synthetic-calibration", action="store_true", help="fake mode without calibration-data (documented approximations)")
     args = p.parse_args(argv)
+    if args.backend == "live" and args.host not in ("127.0.0.1", "localhost", "::1"):
+        raise SystemExit(f"--host {args.host} refused: the live server (real arms) may only bind to loopback; use the ssh -L tunnel")
     if args.backend == "live" and args.synthetic_calibration:
         raise SystemExit("--synthetic-calibration is for fake mode only")
     service = build_service(args)
@@ -421,6 +457,8 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         httpd.server_close()
+        with service.stop_lock:
+            service.stop_seq += 1          # any request still in flight is void and a running motion aborts
         service.backend.close()
     return 0
 
