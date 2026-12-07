@@ -345,10 +345,14 @@ def move_joints(arm: str, joints: Sequence[float], speed: float | None = None, p
     return _c().call("move_joints", {"arm": arm, "joints": list(map(float, joints)), "speed": speed, "payload": payload}, timeout=1800)
 
 
-def validate_motion(arm: str, waypoints=None, joints=None, speed: float | None = None, payload: dict | None = None) -> dict:
-    """Dry run of goto_pose/move_waypoints (pass waypoints) or move_joints (pass joints): same checks, nothing moves."""
+def validate_motion(arm: str, waypoints=None, joints=None, speed: float | None = None, payload: dict | None = None,
+                    start_joints=None) -> dict:
+    """Dry run of goto_pose/move_waypoints (pass waypoints) or move_joints (pass joints): same checks, nothing moves.
+    ``start_joints``: check the path as if the arm started at these joints (e.g. ``end_joints`` of the previous dry run), so the
+    stages after a grasp can be validated before anything moves. The start pose itself is also checked."""
     return _c().call("validate", {"arm": arm, "waypoints": None if waypoints is None else [[list(map(float, a)), list(map(float, b))] for a, b in waypoints],
-                                  "joints": None if joints is None else list(map(float, joints)), "speed": speed, "payload": payload})
+                                  "joints": None if joints is None else list(map(float, joints)), "speed": speed, "payload": payload,
+                                  "start_joints": None if start_joints is None else list(map(float, start_joints))})
 
 
 def open_gripper(arm: str, speed: int | None = None) -> dict:

@@ -187,7 +187,10 @@ class Validator:
         return kin.capsules_world(self.calib.T_world_base(other), joints, self.held.get(other))
 
     # ------------------------------------------------------------------ Cartesian waypoints
-    def plan_waypoints(self, arm: str, waypoints: Any, speed: Any = None, blend: Any = 0, payload: Any = None) -> Plan:
+    def plan_waypoints(self, arm: str, waypoints: Any, speed: Any = None, blend: Any = 0, payload: Any = None,
+                       start_joints: Any = None) -> Plan:
+        """``start_joints`` (dry runs only): plan from these joints instead of the arm's current ones, e.g. to check the legs
+        that follow a grasp before anything has moved. Motion calls never pass it."""
         L = self.limits
         self.check_ready(arm)
         speed_i, blend_i = self.check_speed(speed, blend)
@@ -208,9 +211,15 @@ class Validator:
             targets.append(T_bw @ F.pose_to_matrix(xyz, rpy))
         for i, tgt in enumerate(targets):          # cheap box test of every target before any IK
             self._check_box(arm, tgt, i, _pose_dict(*F.matrix_to_pose(T_wb @ tgt)))
-        state = self.backend.read_state(arm)
-        seed = [float(v) for v in state["joints"]]
-        cur = F.pose_to_matrix(state["pose"][:3], state["pose"][3:])
+        if start_joints is None:
+            state = self.backend.read_state(arm)
+            seed = [float(v) for v in state["joints"]]
+            cur = F.pose_to_matrix(state["pose"][:3], state["pose"][3:])
+        else:
+            seed = _vec(start_joints, 6, "start_joints")
+            sx, sr = self.backend.fk_base(arm, seed)
+            cur = F.pose_to_matrix(sx, sr)
+            self._check_sample(arm, seed, cur, pay, self._other_caps(arm), index=None, stats={})   # the start itself must be legal
         other = self._other_caps(arm)
         plan = Plan(arm, "cartesian", speed=speed_i, blend=blend_i)
         stats: dict = {}
@@ -250,13 +259,13 @@ class Validator:
         return plan
 
     # ------------------------------------------------------------------ joint move
-    def plan_joints(self, arm: str, joints: Any, speed: Any = None, payload: Any = None) -> Plan:
+    def plan_joints(self, arm: str, joints: Any, speed: Any = None, payload: Any = None, start_joints: Any = None) -> Plan:
         L = self.limits
         self.check_ready(arm)
         speed_i, _ = self.check_speed(speed, 0)
         pay = self.payload_for(arm, payload)
         target = _vec(joints, 6, "joints")
-        start = [float(v) for v in self.backend.read_state(arm)["joints"]]
+        start = _vec(start_joints, 6, "start_joints") if start_joints is not None else [float(v) for v in self.backend.read_state(arm)["joints"]]
         span = max(abs(a - b) for a, b in zip(start, target))
         if span > L.max_joint_move_deg:
             raise Refused("jump_too_large", f"largest joint travel {span:.0f} deg > {L.max_joint_move_deg:g}", None, None, _HINTS["jump_too_large"])

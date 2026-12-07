@@ -37,6 +37,7 @@ class Limits:
     # Clearances (mm).
     table_z_world: float = 60.18         # real controller Z of the white platform (240.18 cw - 180)
     table_clearance_mm: float = 15.0     # arm capsule surface above the table (as run_beaker_lift: 15)
+    payload_table_clearance_mm: float = 3.0   # a held object's capsule above the table (a rod may stand in a tube near the bottom)
     scene_clearance_mm: float = 12.0     # to registered obstacles (run_beaker_lift PAN_CLEAR 12)
     arm_clearance_mm: float = 30.0       # between the two arms (run_beaker_lift: 30)
     # Joints (deg). J5 near 0/180 is the wrist singularity.

@@ -305,11 +305,12 @@ class HarnessService:
                              lambda p, stop: self.backend.run_joints(arm, p.legs[0]["joints"], p.speed, stop), payload)
 
     def api_validate(self, arm: str, waypoints: list | None = None, joints: list | None = None, speed: float | None = None,
-                     payload: dict | None = None) -> dict:
-        """Dry run: the same checks as a motion call, nothing moves."""
+                     payload: dict | None = None, start_joints: list | None = None) -> dict:
+        """Dry run: the same checks as a motion call, nothing moves. ``start_joints``: plan from these joints instead of the
+        current ones (e.g. the joints a previous dry run ended at), so a whole multi-stage task can be checked in advance."""
         with self.hw_lock:
-            plan = self.validator.plan_waypoints(arm, waypoints, speed, 0, payload) if waypoints is not None \
-                else self.validator.plan_joints(arm, joints, speed, payload)
+            plan = self.validator.plan_waypoints(arm, waypoints, speed, 0, payload, start_joints) if waypoints is not None \
+                else self.validator.plan_joints(arm, joints, speed, payload, start_joints)
         return {"ok": True, "refused": False, "dry_run": True, "samples_checked": plan.samples, "path_length_mm": round(plan.length_mm, 1),
                 "min_table_gap_mm": plan.min_table_gap_mm, "end_world": plan.legs[-1]["world"], "end_joints": plan.legs[-1]["joints"]}
 

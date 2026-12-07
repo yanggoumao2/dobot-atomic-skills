@@ -77,18 +77,26 @@ class Scene:
         self.dynamic: list[Cylinder] = []
 
     def set_dynamic(self, items: Sequence[dict[str, Any]]) -> list[dict]:
+        """Replace the agent's obstacles. An entry named like a static item (``rack``, ``left_balance``, ``right_balance``)
+        REPLACES that item, e.g. a measured rack, or the rack with ``allow_links=["payload"]`` while pulling a rod out of it.
+        Several entries may share a static name prefix (``rack``, ``rack_2``...). ``set_obstacles([])`` restores the defaults."""
         parsed = [Cylinder.parse(d) for d in items]
-        names = [c.name for c in parsed] + [c.name for c in self.static]
+        names = [c.name for c in parsed]
         if len(set(names)) != len(names):
-            raise ValueError("obstacle names must be unique (and differ from the static furniture)")
+            raise ValueError("obstacle names must be unique")
         self.dynamic = parsed
         return self.describe()["obstacles"]
+
+    def _active(self) -> list[Cylinder]:
+        replaced = {c.name for c in self.dynamic}
+        return [c for c in self.static if c.name not in replaced] + self.dynamic
 
     def describe(self) -> dict:
         return {"frame": "world = right-arm base, mm, real controller Z",
                 "table_z": self.limits.table_z_world,
                 "far_partition": f"x_world <= {FAR_WALL_X_WORLD}",
-                "obstacles": [asdict(c) | {"allow_links": list(c.allow_links)} for c in [*self.static, *self.dynamic]]}
+                "obstacles": [asdict(c) | {"allow_links": list(c.allow_links)} for c in self._active()],
+                "replaced_static": sorted({c.name for c in self.dynamic} & {c.name for c in self.static})}
 
     # ------------------------------------------------------------------ checks
     @staticmethod
@@ -104,14 +112,15 @@ class Scene:
                 continue
             P = self._samples(a, b)
             low = P[:, 2] - r
-            if np.any(low < L.table_z_world + L.table_clearance_mm):
+            need = L.payload_table_clearance_mm if name == "payload" else L.table_clearance_mm   # a held rod may stand in its tube
+            if np.any(low < L.table_z_world + need):
                 i = int(np.argmin(low))
-                return Collision(name, "table", f"{low[i] - L.table_z_world:.0f} mm above table, need >= {L.table_clearance_mm:.0f}", P[i].tolist())
+                return Collision(name, "table", f"{low[i] - L.table_z_world:.0f} mm above table, need >= {need:.0f}", P[i].tolist())
             far = P[:, 0] + r - (FAR_WALL_X_WORLD - L.scene_clearance_mm)
             if np.any(far > 0):
                 i = int(np.argmax(far))
                 return Collision(name, "far_partition", f"x {P[i, 0]:.0f} + r {r:.0f} beyond {FAR_WALL_X_WORLD - L.scene_clearance_mm:.0f}", P[i].tolist())
-            for c in [*self.static, *self.dynamic]:
+            for c in self._active():
                 if name in c.allow_links:
                     continue
                 horiz = np.hypot(P[:, 0] - c.x, P[:, 1] - c.y)
