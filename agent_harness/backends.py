@@ -328,6 +328,15 @@ class LiveBackend(Backend):
                 report["clear_error"] = "ok" if _reply_status(reply) == 0 else f"not acknowledged: {reply!r}"
             except Exception as error:  # noqa: BLE001
                 report["clear_error"] = f"failed: {error}"
+            # ClearError alone was not enough on the rig (second run, same day): the next MovL was echoed but still not executed.
+            # What did work was a fresh DisableRobot/EnableRobot (server restart). So leave the stopped arm disabled at rest
+            # (brakes on a stationary arm, the jaws keep their grip) and let the next motion re-enable it lazily.
+            try:
+                report["disable"] = a.disable()
+                a.session_open = False
+                report["re_enable"] = "on the next motion"
+            except Exception as error:  # noqa: BLE001
+                report["disable"] = f"failed: {error}"
         self.log(f"halted {a.arm}: {report}")
         return report
 
