@@ -92,6 +92,7 @@ def stop_test(arm: str, start: np.ndarray, rpy, how: str, stop_file: Path, log: 
 
 
 def main() -> int:
+    global DROP, SIDE
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--arm", action="append", choices=("left", "right"), required=True)
     p.add_argument("--url", default="http://127.0.0.1:18790")
@@ -101,7 +102,6 @@ def main() -> int:
     p.add_argument("--side", type=float, default=SIDE, help="mm along world X, sign = direction (default 80)")
     p.add_argument("--min-start-z", type=float, default=MIN_START_Z, help="refuse to move below this start height (fake arms start lower)")
     a = p.parse_args()
-    global DROP, SIDE
     DROP, SIDE = a.drop, a.side
     sdk.connect(a.url)
     stop_file = Path(a.stop_file)
