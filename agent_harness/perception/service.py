@@ -36,6 +36,7 @@ MOLMO_PATH = os.environ.get("MOLMO_PATH", os.path.join(MODELS_DIR, "Molmo2-8B"))
 # Quadro RTX 8000 is Turing (no native bf16 tensor cores). Measured: Molmo2 in float16 overflows to
 # NaN (output is all "!"), bfloat16 works (slower, emulated). Override with PERCEPTION_DTYPE.
 DTYPE_NAME = os.environ.get("PERCEPTION_DTYPE", "bfloat16")
+SAM3_DTYPE_NAME = os.environ.get("SAM3_DTYPE", "float16")  # see README for the fp16/fp32 check
 MOLMO_MAX_NEW_TOKENS = int(os.environ.get("MOLMO_MAX_NEW_TOKENS", "256"))
 
 ROLE = "main"
@@ -48,6 +49,10 @@ _state = {"sam3": None, "molmo": None, "errors": {}}
 # ---------------------------------------------------------------- helpers
 def _dtype():
     return getattr(torch, DTYPE_NAME)
+
+
+def _sdtype():
+    return getattr(torch, SAM3_DTYPE_NAME)
 
 
 def pick_gpu() -> int:
@@ -86,14 +91,14 @@ class Sam3:
         from transformers import Sam3Model, Sam3Processor  # needs a transformers with SAM3
         self.dev = torch.device(f"cuda:{pick_gpu()}")
         self.processor = Sam3Processor.from_pretrained(path)
-        self.model = Sam3Model.from_pretrained(path, torch_dtype=_dtype()).to(self.dev).eval()
+        self.model = Sam3Model.from_pretrained(path, dtype=_sdtype()).to(self.dev).eval()
         self.tracker = None
         self.tracker_proc = None
         self.path = path
 
     def text(self, image: Image.Image, prompt: str, threshold: float):
         inputs = self.processor(images=image, text=prompt, return_tensors="pt").to(self.dev)
-        inputs = {k: (v.to(_dtype()) if v.is_floating_point() else v) for k, v in inputs.items()}
+        inputs = {k: (v.to(_sdtype()) if v.is_floating_point() else v) for k, v in inputs.items()}
         with torch.inference_mode():
             out = self.model(**inputs)
         res = self.processor.post_process_instance_segmentation(
@@ -108,10 +113,10 @@ class Sam3:
         if self.tracker is None:
             self.tracker_proc = Sam3TrackerProcessor.from_pretrained(self.path)
             self.tracker = Sam3TrackerModel.from_pretrained(
-                self.path, torch_dtype=_dtype()).to(self.dev).eval()
+                self.path, dtype=_sdtype()).to(self.dev).eval()
         inputs = self.tracker_proc(images=image, input_points=[[points]],
                                    input_labels=[[labels]], return_tensors="pt").to(self.dev)
-        inputs = {k: (v.to(_dtype()) if v.is_floating_point() else v) for k, v in inputs.items()}
+        inputs = {k: (v.to(_sdtype()) if v.is_floating_point() else v) for k, v in inputs.items()}
         with torch.inference_mode():
             out = self.tracker(**inputs, multimask_output=True)
         masks = self.tracker_proc.post_process_masks(
@@ -146,7 +151,7 @@ class Molmo:
         self.dev = torch.device(f"cuda:{pick_gpu()}")
         self.processor = AutoProcessor.from_pretrained(path, trust_remote_code=True)
         self.model = AutoModelForImageTextToText.from_pretrained(
-            path, trust_remote_code=True, torch_dtype=_dtype()).to(self.dev).eval()
+            path, trust_remote_code=True, dtype=_dtype()).to(self.dev).eval()
 
     def point(self, image: Image.Image, prompt: str):
         messages = [{"role": "user", "content": [
@@ -279,7 +284,7 @@ def health():
         "molmo_loaded": _state["molmo"] is not None,
         "sam3_path": SAM3_PATH, "molmo_path": MOLMO_PATH,
         "sam3_present": os.path.isdir(SAM3_PATH), "molmo_present": os.path.isdir(MOLMO_PATH),
-        "dtype": DTYPE_NAME,
+        "dtype": DTYPE_NAME, "sam3_dtype": SAM3_DTYPE_NAME,
         "device": {"sam3": str(_state["sam3"].dev) if _state["sam3"] else None,
                    "molmo": str(_state["molmo"].dev) if _state["molmo"] else None},
         "gpu_memory": gpus, "service_allocated_mb": mine, "errors": _state["errors"],

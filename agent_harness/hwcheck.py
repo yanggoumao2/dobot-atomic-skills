@@ -97,8 +97,12 @@ def main() -> int:
     p.add_argument("--url", default="http://127.0.0.1:18790")
     p.add_argument("--stop-file", required=True, help="the server's STOP file (run root / STOP)")
     p.add_argument("--out", default="hwcheck.json")
+    p.add_argument("--drop", type=float, default=DROP, help="mm down from the start pose (default 80)")
+    p.add_argument("--side", type=float, default=SIDE, help="mm along world X, sign = direction (default 80)")
     p.add_argument("--min-start-z", type=float, default=MIN_START_Z, help="refuse to move below this start height (fake arms start lower)")
     a = p.parse_args()
+    global DROP, SIDE
+    DROP, SIDE = a.drop, a.side
     sdk.connect(a.url)
     stop_file = Path(a.stop_file)
     if stop_file.exists():
