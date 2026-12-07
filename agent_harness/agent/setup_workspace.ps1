@@ -1,4 +1,4 @@
-# Build (or refresh) the Codex agent workspace on Windows.
+﻿# Build (or refresh) the Codex agent workspace on Windows.
 # The workspace sits outside this repository on purpose: the agent sees only the client SDK, its README,
 # the rules and the task texts, never the demo's hand-written planners.
 param(

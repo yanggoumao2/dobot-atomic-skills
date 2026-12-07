@@ -1,4 +1,4 @@
-# Run one task with Codex CLI (gpt-6-astra) as the policy.
+﻿# Run one task with Codex CLI (gpt-6-astra) as the policy.
 # Prerequisite on the workstation: agent_harness.server running (fake or live) on 127.0.0.1:18790.
 # This script opens the ssh tunnel, checks the server answers, runs codex exec, then closes the tunnel.
 param(
@@ -31,9 +31,14 @@ try {
 读 AGENTS.md、tasks/bench.md 和 tasks/$Task.md，然后完成 tasks/$Task.md 里的任务。
 本次运行目录：$runDir （BENCH_RUN_DIR 已设好）。先读 agent_harness/README.md 和 notes.md。
 "@
-    codex.cmd exec -C $Workspace -m $Model -c "model_reasoning_effort=`"$Effort`"" `
+    # codex.cmd is a cmd shim that splits quoted multi-line arguments; hand the prompt over as a file instead.
+    Set-Content -Path "$runDir/prompt.md" -Value $prompt -Encoding utf8
+    $short = "Read the file $runDir/prompt.md (UTF-8) and follow it exactly."
+    # Codex writes progress to stderr; under ErrorActionPreference=Stop PowerShell 5.1 would treat that as fatal.
+    $ErrorActionPreference = "Continue"
+    $null | codex.cmd exec -C $Workspace -m $Model -c "model_reasoning_effort=$Effort" `
         -s workspace-write -c "sandbox_workspace_write.network_access=true" `
-        --json -o "$runDir/codex_last_message.md" $prompt 2>&1 | Tee-Object -FilePath "$runDir/codex_events.jsonl"
+        --json -o "$runDir/codex_last_message.md" $short 2>&1 | Tee-Object -FilePath "$runDir/codex_events.jsonl"
 }
 finally {
     if (-not $tunnel.HasExited) { Stop-Process -Id $tunnel.Id -Force }
