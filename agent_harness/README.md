@@ -85,11 +85,14 @@ avoid passing arguments. Run folder (client): images, depth `.npy`, masks, `call
 | `validate_motion(arm, waypoints=None, joints=None, ..., start_joints=None)` | dry run, nothing moves; `start_joints` checks the path as if the arm started there (chain stages with the previous dry run's `end_joints`) |
 | `open_gripper(arm)`, `close_gripper(arm, code=..., width_mm=...)` | start/target/final code and width; stopping short of the target means something is between the pads (feedback only, not proof of a grasp) |
 | `stop(latch=False)` | StopScript on enabled arms |
-| `get_scene()`, `set_obstacles([...])` | register vertical-cylinder obstacles; `allow_links=["fingers", "gripper", "payload"]` for objects you mean to touch. An entry named `rack`, `left_balance` or `right_balance` REPLACES that default (e.g. the rack with `allow_links=["payload"]` while pulling a rod out of a tube); `set_obstacles([])` restores the defaults |
+| `get_scene()`, `set_obstacles([...])` | register vertical-cylinder obstacles; `allow_links=["fingers", "gripper", "payload"]` for objects you mean to touch. An entry named `rack`, `left_balance` or `right_balance` REPLACES that default (e.g. the rack with `allow_links=["payload"]` while pulling a rod out of a tube); `set_obstacles([])` restores the defaults. A **measured** obstacle may carry `clearance_mm` (default 12, floor 5). A `payload` inside the footprint of an obstacle that allows `payload` is not checked against the table there (a rod resting in its tube) |
 | `rpy_to_matrix, matrix_to_rpy, pose_to_matrix, matrix_to_pose` | the controller's Euler convention as numpy |
 
 `speed` is the controller speed percent (SpeedFactor with SpeedL/AccL or SpeedJ/AccJ): default 10, **server cap 30**. `payload =
 {"start_mm", "end_mm", "radius_mm"}` declares a held object along tool Z from the flange so its capsule is collision checked.
+Omitting it (`None`) means the payload the server remembers for that arm, until the gripper actually opens fully (code >= 250),
+also in `validate_motion` with `start_joints`. Pass `payload={}` for an explicitly empty hand: the steps after a release in a dry
+run, or after a partial open (e.g. code 100) that lets go of the object.
 
 ### Results and refusals
 
@@ -105,7 +108,7 @@ What is checked before anything moves: finite inputs; speed cap; leg length (<= 
 (x in +-560, y in -860..-100, z in 80..650, radius <= 650); then every 10 mm / 10 deg along each straight leg (joint moves every 5 deg):
 IK from the previous sample (controller `InverseSolution` live, `nova2_model` fake), branch-flip detector (15 deg), joint limits, elbow
 fold, wrist singularity (J5 within 5 deg of 0/180), and capsule collisions of the arm links, gripper and payload against the table
-(15 mm; a held payload only 3 mm), the far partition, static furniture, your obstacles (12 mm) and the other arm held at its current pose (30 mm). Limits are in
+(15 mm; a held payload only 3 mm, and none inside a container that allows the payload), the far partition, static furniture, your obstacles (12 mm, or the obstacle's own `clearance_mm` >= 5 when you measured it) and the other arm held at its current pose (30 mm). Limits are in
 `limits.py`; `--limits file.json` overrides them.
 
 ## Hardware checks pending (supervised, not testable offline)
