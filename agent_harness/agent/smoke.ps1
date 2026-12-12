@@ -9,10 +9,15 @@ $ErrorActionPreference = "Stop"
 $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
 $runDir = "$Workspace/runs/smoke-$stamp"
 New-Item -ItemType Directory -Force -Path $runDir | Out-Null
-$tunnel = Start-Process -FilePath ssh -ArgumentList @("-N", "-o", "ExitOnForwardFailure=yes", "-L", "${Port}:127.0.0.1:${Port}", $SshHost) -PassThru -WindowStyle Hidden
+$tunnel = Start-Process -FilePath ssh -ArgumentList @("-N", "-o", "ExitOnForwardFailure=no", "-L", "${Port}:127.0.0.1:${Port}", $SshHost) -PassThru -WindowStyle Hidden
 try {
     Start-Sleep -Seconds 3
+    # The hp-workstation alias may carry its own RemoteForward (a proxy port) that fails when another session holds it;
+    # ExitOnForwardFailure=yes would then kill this tunnel too. Check our own -L forward instead.
     if ($tunnel.HasExited) { throw "ssh tunnel exited" }
+    if (-not (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Where-Object OwningProcess -eq $tunnel.Id)) {
+        throw "ssh tunnel is not listening on local port $Port (port busy?)"
+    }
     $env:BENCH_URL = "http://127.0.0.1:$Port"
     $env:BENCH_RUN_DIR = $runDir
     $env:PYTHONPATH = $Workspace

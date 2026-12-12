@@ -9,7 +9,10 @@ Static furniture comes from numbers the demo already uses:
     (x_world = 16 - x_left); used as the half-space x_world <= 276.
 Vessels (beakers, bottle) are NOT in the default scene: the agent grasps them. Register what it
 must avoid with ``set_obstacles``; objects it will touch can name the links allowed to touch them
-(``allow_links``, e.g. ["fingers", "gripper"]).
+(``allow_links``, e.g. ["fingers", "gripper"]). A MEASURED obstacle may carry its own ``clearance_mm``
+(not below Limits.min_obstacle_clearance_mm); the defaults keep Limits.scene_clearance_mm.
+A held payload inside the footprint of an obstacle that allows the payload (a rod standing in its tube
+in the rack) is not checked against the table there: it rests on that container's floor.
 
 All balance/rack positions are ESTIMATES of one bench layout; refresh them from perception.
 """
@@ -39,16 +42,21 @@ class Cylinder:
     z_top: float
     allow_links: tuple[str, ...] = ()
     source: str = "agent"
+    clearance_mm: float | None = None      # None = Limits.scene_clearance_mm
 
     @staticmethod
     def parse(d: dict[str, Any]) -> "Cylinder":
         try:
+            clearance = d.get("clearance_mm")
             c = Cylinder(str(d["name"]), float(d["x"]), float(d["y"]), float(d["radius"]), float(d["z_bottom"]),
-                         float(d["z_top"]), tuple(str(s) for s in d.get("allow_links", ())), "agent")
+                         float(d["z_top"]), tuple(str(s) for s in d.get("allow_links", ())), "agent",
+                         None if clearance is None else float(clearance))
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(f"obstacle needs name, x, y, radius, z_bottom, z_top (numbers): {error}") from None
         if not all(math.isfinite(v) for v in (c.x, c.y, c.radius, c.z_bottom, c.z_top)) or c.radius <= 0 or c.z_top <= c.z_bottom:
             raise ValueError(f"obstacle {c.name}: need finite numbers, radius > 0 and z_top > z_bottom")
+        if c.clearance_mm is not None and not math.isfinite(c.clearance_mm):
+            raise ValueError(f"obstacle {c.name}: clearance_mm must be a finite number")
         return c
 
 
@@ -81,6 +89,10 @@ class Scene:
         REPLACES that item, e.g. a measured rack, or the rack with ``allow_links=["payload"]`` while pulling a rod out of it.
         Several entries may share a static name prefix (``rack``, ``rack_2``...). ``set_obstacles([])`` restores the defaults."""
         parsed = [Cylinder.parse(d) for d in items]
+        floor = self.limits.min_obstacle_clearance_mm
+        for c in parsed:
+            if c.clearance_mm is not None and c.clearance_mm < floor:
+                raise ValueError(f"obstacle {c.name}: clearance_mm {c.clearance_mm:g} is below the floor {floor:g} mm")
         names = [c.name for c in parsed]
         if len(set(names)) != len(names):
             raise ValueError("obstacle names must be unique")
@@ -113,8 +125,15 @@ class Scene:
             P = self._samples(a, b)
             low = P[:, 2] - r
             need = L.payload_table_clearance_mm if name == "payload" else L.table_clearance_mm   # a held rod may stand in its tube
-            if np.any(low < L.table_z_world + need):
-                i = int(np.argmin(low))
+            short = low < L.table_z_world + need
+            if name == "payload":
+                # Inside the footprint of a container the payload is allowed into (a rod in its tube in the rack) the payload
+                # rests on that container's floor; the container itself already stands between it and the table.
+                for c in self._active():
+                    if "payload" in c.allow_links:
+                        short &= np.hypot(P[:, 0] - c.x, P[:, 1] - c.y) >= c.radius
+            if np.any(short):
+                i = int(np.argmin(np.where(short, low, np.inf)))
                 return Collision(name, "table", f"{low[i] - L.table_z_world:.0f} mm above table, need >= {need:.0f}", P[i].tolist())
             far = P[:, 0] + r - (FAR_WALL_X_WORLD - L.scene_clearance_mm)
             if np.any(far > 0):
@@ -123,11 +142,13 @@ class Scene:
             for c in self._active():
                 if name in c.allow_links:
                     continue
+                m = L.scene_clearance_mm if c.clearance_mm is None else c.clearance_mm
                 horiz = np.hypot(P[:, 0] - c.x, P[:, 1] - c.y)
-                hit = (horiz < c.radius + r + L.scene_clearance_mm) & (P[:, 2] - r < c.z_top + L.scene_clearance_mm) & (P[:, 2] + r > c.z_bottom - L.scene_clearance_mm)
+                hit = (horiz < c.radius + r + m) & (P[:, 2] - r < c.z_top + m) & (P[:, 2] + r > c.z_bottom - m)
                 if np.any(hit):
                     i = int(np.argmax(hit))
-                    return Collision(name, c.name, f"horizontal {horiz[i]:.0f} < {c.radius + r + L.scene_clearance_mm:.0f}, z {P[i, 2]:.0f} below top {c.z_top:.0f}", P[i].tolist())
+                    return Collision(name, c.name, f"horizontal {horiz[i]:.0f} < {c.radius + r + m:.0f}, capsule bottom z {P[i, 2] - r:.0f} "
+                                                   f"< top {c.z_top:.0f} + clearance {m:.0f}", P[i].tolist())
         return None
 
     def check_arms(self, caps_a: Sequence[tuple], caps_b: Sequence[tuple]) -> Collision | None:

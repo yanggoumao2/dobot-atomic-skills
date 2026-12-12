@@ -40,6 +40,49 @@ class StaticOverride(unittest.TestCase):
         self.assertEqual(scene.check([rod_in_rack]).obstacle, "rack")   # defaults back
 
 
+class MeasuredObstacleClearance(unittest.TestCase):
+    """2026-12-08 rehearsal: the default rack (solid to 170 above the table) blocks the grasp that worked live on 12-04
+    (fingertips ~15 mm above the 117 mm tube mouths). A measured rack may carry its own, smaller clearance."""
+
+    RACK = {"name": "rack", "x": -327, "y": -260, "radius": 90, "z_bottom": -1000, "z_top": 60.18 + 117}
+
+    def test_measured_rack_with_its_own_clearance(self):
+        scene = Scene(Limits())
+        fingers = cap(60.18 + 117 + 8, name="fingers")             # capsule bottom 8 mm above the tube mouths
+        scene.set_dynamic([self.RACK])
+        self.assertEqual(scene.check([fingers]).obstacle, "rack")   # default clearance 12: refused
+        scene.set_dynamic([self.RACK | {"clearance_mm": 5}])
+        self.assertIsNone(scene.check([fingers]))                   # measured, 5 mm: allowed
+        self.assertEqual(scene.check([cap(60.18 + 117 + 3, name="fingers")]).obstacle, "rack")   # 3 mm still refused
+        self.assertEqual(scene.describe()["obstacles"][-1]["clearance_mm"], 5.0)
+
+    def test_clearance_floor(self):
+        scene = Scene(Limits())
+        with self.assertRaises(ValueError):
+            scene.set_dynamic([self.RACK | {"clearance_mm": 2}])
+        with self.assertRaises(ValueError):
+            scene.set_dynamic([self.RACK | {"clearance_mm": float("nan")}])
+        self.assertEqual(scene.describe()["replaced_static"], [])  # a refused call changes nothing
+
+    def test_defaults_keep_the_scene_clearance(self):
+        scene = Scene(Limits())
+        self.assertEqual(scene.check([cap(60.18 + 170 + 8, name="fingers")]).obstacle, "rack")
+
+
+class PayloadInContainer(unittest.TestCase):
+    def test_payload_resting_in_an_allowed_container_skips_the_table_check_there_only(self):
+        scene = Scene(Limits())
+        rod_on_tube_floor = cap(60.18 - 1)                          # capsule bottom 1 mm into the table plane, inside the rack
+        scene.set_dynamic([{"name": "rack", "x": -327, "y": -260, "radius": 90, "z_bottom": -1000, "z_top": 177.18,
+                            "allow_links": ["payload"]}])
+        self.assertIsNone(scene.check([rod_on_tube_floor]))
+        outside = cap(60.18 - 1, x=-100.0, y=-450.0)                 # same rod away from the rack: table refuses
+        self.assertEqual(scene.check([outside]).obstacle, "table")
+        self.assertEqual(scene.check([cap(60.18 + 5, name="fingers")]).obstacle, "table")   # fingers: never exempt
+        scene.set_dynamic([])                                       # default rack does not allow the payload
+        self.assertEqual(scene.check([rod_on_tube_floor]).obstacle, "table")
+
+
 class DryRunFromAssumedStart(unittest.TestCase):
     def setUp(self):
         calib, backend, scene, limits, v, run_root = fx.make_stack()

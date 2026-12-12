@@ -281,11 +281,13 @@ class LiveBackend(Backend):
             raise MotionAborted(str(error)) from None
 
     @staticmethod
-    def _timeout_cartesian(dist_mm: float, speed: int) -> float:
-        # Hardware check pending: whether SpeedFactor and SpeedL multiply is not measured. Assume the worse case,
-        # effective speed = speed^2/100 percent (0.8 mm/s per percent), so the arrival timeout cannot fire early.
+    def _timeout_cartesian(dist_mm: float, speed: int, turn_deg: float = 0.0) -> float:
+        # Assume the worse case, effective speed = speed^2/100 percent, so the arrival timeout cannot fire early.
+        # Measured 12-07 (hwcheck): speed 5/10/20/30 -> 3.5/12.5/33/44 mm/s, far above 0.8 mm/s per percent.
+        # Orientation counts too: on 12-08 a pure 74 deg turn at speed 3 (0 mm) ran ~2 deg/s and hit the old 30 s floor.
         rate = max(0.2, 0.8 * speed * speed / 100.0)
-        return min(1500.0, max(30.0, dist_mm / rate + 30.0))
+        turn_rate = max(0.25, 5.0 * speed * speed / 100.0)          # deg/s; speed 3 -> 0.45 deg/s (measured ~2)
+        return min(1500.0, max(30.0, dist_mm / rate + turn_deg / turn_rate + 30.0))
 
     @staticmethod
     def _timeout_joint(span_deg: float, speed: int) -> float:
@@ -385,16 +387,20 @@ class LiveBackend(Backend):
                 self._clear_cp(a)
                 a.driver._configure_speed(a.rig, int(speed), linear=True)
                 a.speed = int(speed)
-                prev = np.array(a.read()["pose"][:3])
-                total = 0.0
+                here = a.read()["pose"]
+                prev = np.array(here[:3], float)
+                prev_R = F.rot_from_rpy(here[3:6])
+                total, turn = 0.0, 0.0
                 for leg in legs:
                     if should_stop():
                         raise MotionAborted("stop requested")
                     a.move([float(v) for v in leg["xyz"]], [float(v) for v in leg["rpy"]], [float(v) for v in leg["joints"]])
                     total += float(np.linalg.norm(np.array(leg["xyz"]) - prev))
-                    prev = np.array(leg["xyz"])
+                    R = F.rot_from_rpy(leg["rpy"])
+                    turn += F.rotation_angle_deg(prev_R.T @ R)
+                    prev, prev_R = np.array(leg["xyz"]), R
                 last = legs[-1]
-                self._wait(a, last["xyz"], last["rpy"], last["joints"], should_stop, self._timeout_cartesian(total, int(speed)))
+                self._wait(a, last["xyz"], last["rpy"], last["joints"], should_stop, self._timeout_cartesian(total, int(speed), turn))
                 st = a.settle()
             except BaseException as error:
                 error.halt_report = self._halt(a)       # legs 0..k-1 may already be queued: stop them before the lock is released

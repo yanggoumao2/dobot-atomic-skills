@@ -185,6 +185,15 @@ class LiveWiring(unittest.TestCase):
         self.assertFalse([e for e in self.log if e[0] == "open_session" and e[1] == "left"])   # the other arm was never enabled
         self.assertLess(out["error_mm"], 0.5)
 
+    def test_turn_in_place_gets_time_for_the_rotation(self):
+        # 12-08 live: a pure 74 deg turn at speed 3 (0 mm) hit the 30 s floor at ~2 deg/s and was stopped.
+        out = self.service.handle("goto_pose", {"arm": "right", "xyz": [-100, -450, 400], "rpy": DOWN, "speed": 10})
+        self.assertTrue(out["ok"], out)
+        out = self.service.handle("goto_pose", {"arm": "right", "xyz": [-100, -450, 400], "rpy": [180.0, 0.0, 16.0], "speed": 3})
+        self.assertTrue(out["ok"], out)
+        timeout = [e for e in self.log if e[0] == "wait"][-1][1]
+        self.assertGreater(timeout, 74.0 / 2.0 * 2)                             # at least twice the measured ~37 s
+
     def test_blend_is_refused_and_cp0_failure_fails_closed(self):
         out = self.service.handle("move_waypoints", {"arm": "right", "waypoints": [[[-100, -450, 400], DOWN]], "blend": 20})
         self.assertEqual(out["reason"], "blend_not_allowed")

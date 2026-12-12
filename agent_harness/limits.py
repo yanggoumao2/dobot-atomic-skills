@@ -39,6 +39,7 @@ class Limits:
     table_clearance_mm: float = 15.0     # arm capsule surface above the table (as run_beaker_lift: 15)
     payload_table_clearance_mm: float = 3.0   # a held object's capsule above the table (a rod may stand in a tube near the bottom)
     scene_clearance_mm: float = 12.0     # to registered obstacles (run_beaker_lift PAN_CLEAR 12)
+    min_obstacle_clearance_mm: float = 5.0   # floor for an obstacle's own clearance_mm (a MEASURED obstacle may ask for less than 12)
     arm_clearance_mm: float = 30.0       # between the two arms (run_beaker_lift: 30)
     # Joints (deg). J5 near 0/180 is the wrist singularity.
     j5_margin_deg: float = 5.0           # run_cartesian_jog WRIST_MARGIN_DEG

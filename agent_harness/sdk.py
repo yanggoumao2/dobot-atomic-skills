@@ -383,6 +383,9 @@ def get_scene() -> dict:
 
 
 def set_obstacles(obstacles: Sequence[dict]) -> dict:
-    """Replace YOUR registered obstacles (the static furniture stays). Each: {"name", "x", "y", "radius", "z_bottom", "z_top"[, "allow_links": ["fingers", "gripper"]]}
-    as vertical cylinders in world mm. Objects you mean to grasp should list the links allowed to touch them."""
+    """Replace YOUR registered obstacles (the static furniture stays unless an entry has its name, e.g. "rack").
+    Each: {"name", "x", "y", "radius", "z_bottom", "z_top"[, "allow_links": ["fingers", "gripper"]][, "clearance_mm": 5..]}
+    as vertical cylinders in world mm. Objects you mean to grasp should list the links allowed to touch them.
+    ``clearance_mm`` (default 12, floor 5) is for MEASURED obstacles only. A payload inside the footprint of an obstacle
+    that allows "payload" is not checked against the table there (a rod resting in its tube)."""
     return _c().call("set_obstacles", {"obstacles": list(obstacles)})
